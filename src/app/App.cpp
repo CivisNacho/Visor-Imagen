@@ -7,7 +7,9 @@
 #include <wil/result.h>
 #include <windowsx.h>
 
+#include "decode/Exif.h"
 #include "isolation/DecodeHost.h"
+#include "pipeline/MappedFile.h"
 
 #include <algorithm>
 #include <cmath>
@@ -70,6 +72,52 @@ uint64_t CacheBudget(const GpuDevice& gpu) {
     return std::clamp(memory.Budget / 2, kMin, kMax);
 }
 
+constexpr ULONG_PTR kCopyOpenFile = 0x56495352;  // "VISR": WM_COPYDATA con una ruta a abrir
+constexpr UINT_PTR kChromeTimer = 3;              // ocultar la interfaz / retirar avisos
+constexpr double kFadeSeconds = 0.14;             // fundido entre imágenes, breve
+
+// Instancia única: entrega el archivo a una ventana de Visor ya abierta. false si no hay ninguna
+// (o no respondió), y entonces esta instancia abre su propia ventana.
+bool SendToRunningInstance(const std::wstring& file) {
+    const HWND other = FindWindowW(L"VisorWindow", nullptr);
+    if (!other)
+        return false;
+    std::wstring full(32768, L'\0');
+    const DWORD length = GetFullPathNameW(file.c_str(), DWORD(full.size()), full.data(), nullptr);
+    if (!length || length >= full.size())
+        return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(other, &pid);
+    AllowSetForegroundWindow(pid);  // para que la otra ventana pueda pasar al frente
+    COPYDATASTRUCT data{kCopyOpenFile, DWORD((length + 1) * sizeof(wchar_t)), full.data()};
+    DWORD_PTR result = 0;
+    return SendMessageTimeoutW(other, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG, 3000, &result) &&
+           result;
+}
+
+App::FileStamp StampOf(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA attributes{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes))
+        return {};
+    return {(uint64_t(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow,
+            (uint64_t(attributes.ftLastWriteTime.dwHighDateTime) << 32) | attributes.ftLastWriteTime.dwLowDateTime};
+}
+
+std::wstring Widen(const std::string& text) {
+    if (text.empty())
+        return {};
+    const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), nullptr, 0);
+    std::wstring wide(size_t(std::max(0, length)), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), wide.data(), length);
+    return wide;
+}
+
+// Reloj de la interfaz, en segundos.
+double Now() {
+    static const auto start = Clock::now();
+    return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
 }  // namespace
 
 int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> args) {
@@ -84,15 +132,36 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
             dumpZoom_ = std::wcstof(args[++i].c_str(), nullptr);  // --dump con un zoom centrado concreto
         } else if (args[i] == L"--progressive") {
             dumpProgressive_ = true;  // --dump tras subir los tiles por el bucle normal (8 por fotograma)
+        } else if (args[i] == L"--new-window") {
+            newWindow_ = true;
+        } else if (args[i] == L"--show-ui") {
+            showUi_ = true;  // --dump con la interfaz visible (y las miniaturas cargadas)
+        } else if (args[i] == L"--show-info") {
+            showUi_ = showInfo_ = true;
+        } else if (args[i] == L"--show-help") {
+            showUi_ = showHelp_ = true;
         } else
             file = args[i];
     }
 
+    // Instancia única: si ya hay un Visor abierto, abre allí el archivo y termina.
+    if (!bench_ && !newWindow_ && !file.empty() && SendToRunningInstance(file))
+        return 0;
+
     window_.create(instance, this);
+    // Los botones de la app en la barra de título reciben clics; el resto de la barra arrastra la ventana.
+    window_.setInteractiveTest([this](POINT p) {
+        return overlay_.hitTest({float(p.x), float(p.y)}).action != UiAction::None;
+    });
     // Las pruebas automáticas no roban el foco; con --dump la ventana queda fuera de la pantalla.
     if (!dumpPath_.empty())
         SetWindowPos(window_.hwnd(), nullptr, -20000, -20000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     createGraphics();
+    overlay_.setPinned(showUi_);
+    if (showInfo_)
+        overlay_.toggleInfo();
+    if (showHelp_)
+        overlay_.toggleHelp();
     ShowWindow(window_.hwnd(), bench_ ? SW_SHOWNOACTIVATE : showCommand);
 
     if (!file.empty())
@@ -108,7 +177,8 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
     for (;;) {
         // Mientras el zoom/paneo se anima o faltan tiles por subir se procesan mensajes sin bloquear y se
         // dibuja cada fotograma (Present espera a la tasa de refresco); en reposo se duerme en GetMessage.
-        const bool animating = view_.animating() || (renderer_ && renderer_->tilesPending());
+        const bool animating =
+            view_.animating() || (renderer_ && renderer_->tilesPending()) || overlayAnimating_ || fading(Now());
         if (animating ? !PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE) : !GetMessageW(&msg, nullptr, 0, 0)) {
             if (!animating)
                 break;
@@ -140,7 +210,32 @@ void App::createGraphics() {
     renderer_->setDpi(GetDpiForWindow(hwnd));
     cache_ = std::make_unique<ImageCache>(CacheBudget(*gpu_));
     scheduler_ = std::make_unique<DecodeScheduler>(*gpu_, [hwnd] { PostMessageW(hwnd, WM_APP_DECODED, 0, 0); });
-    view_.setViewport(float(rc.right), float(rc.bottom));
+    overlay_.releaseDeviceResources();
+    overlay_.setDpi(GetDpiForWindow(hwnd));
+    layoutWidth_ = -1;
+    updateLayout();
+}
+
+void App::updateLayout() {
+    RECT rc{};
+    GetClientRect(window_.hwnd(), &rc);
+    if (rc.right <= 0 || rc.bottom <= 0)
+        return;
+    const Window::Caption caption = window_.caption();
+    overlay_.setTitleBar(caption.height, caption.buttonsLeft);
+    overlay_.setViewport(float(rc.right), float(rc.bottom));
+    // La imagen ocupa lo que queda bajo la barra de título (todo, en pantalla completa).
+    const float top = overlay_.contentTop();
+    if (top != contentTop_ || float(rc.right) != layoutWidth_ || float(rc.bottom) != layoutHeight_) {
+        contentTop_ = top;
+        layoutWidth_ = float(rc.right);
+        layoutHeight_ = float(rc.bottom);
+        view_.setViewport(float(rc.right), std::max(1.0f, float(rc.bottom) - top));
+    }
+}
+
+bool App::fading(double now) const {
+    return fadeFrom_ && now - fadeStart_ < kFadeSeconds;
 }
 
 void App::onDeviceLost() {
@@ -150,6 +245,7 @@ void App::onDeviceLost() {
         THROW_HR(DXGI_ERROR_DEVICE_REMOVED);
     scheduler_.reset();
     displayed_.reset();
+    thumbs_.clear();
     cache_.reset();
     renderer_.reset();
     gpu_.reset();
@@ -162,6 +258,8 @@ void App::openFile(const std::wstring& path) {
     errors_.clear();
     noPreview_.clear();
     tooBigToPrefetch_.clear();
+    noThumb_.clear();
+    thumbs_.clear();
     folder_.open(path, window_.hwnd(), WM_APP_FOLDER_CHANGED);
     if (folder_.empty())
         return;
@@ -188,7 +286,7 @@ void App::prewarmIsolation() {
 void App::openDialog() {
     auto dialog = wil::CoCreateInstance<IFileOpenDialog>(CLSID_FileOpenDialog);
     const COMDLG_FILTERSPEC filters[] = {
-        {L"Imágenes", L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.apng;*.gif;*.webp;*.avif;*.jxl;*.tif;*.tiff;*.bmp;*.dib;*.ico;*.jxr;*.wdp;*.dds"},
+        {L"Imágenes", L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.apng;*.gif;*.webp;*.avif;*.jxl;*.heic;*.heif;*.hif;*.psd;*.psb;*.tif;*.tiff;*.bmp;*.dib;*.ico;*.jxr;*.wdp;*.dds"},
         {L"Todos los archivos", L"*.*"},
     };
     dialog->SetFileTypes(ARRAYSIZE(filters), filters);
@@ -223,11 +321,20 @@ void App::showCurrent() {
         return;
 
     const GpuImage* previous = displayed_.get();
+    const std::wstring previousPath = displayedPath_;
     auto full = cache_->full(currentPath_);
     auto best = full ? full : cache_->preview(currentPath_);
     const auto error = errors_.find(currentPath_);
     if (best) {
         if (best != displayed_) {
+            // Otra imagen (no la versión completa de la misma): fundido desde la anterior tal como se veía.
+            if (displayed_ && previousPath != currentPath_ && !bench_) {
+                fadeFrom_ = displayed_;
+                fadeTransform_ = view_.transform();
+                fadeZoom_ = view_.zoom();
+                fadeFrame_ = frame_ < displayed_->frameCount() ? frame_ : 0;
+                fadeStart_ = Now();
+            }
             frame_ = 0;
             displayed_ = std::move(best);
         }
@@ -285,12 +392,36 @@ void App::scheduleJobs() {
                 jobs.push_back({path, DecodeKind::Full, priority++, 0, 0, true});
         }
     }
+    // Miniaturas de la tira (y un margen), por detrás de todo lo demás.
+    if (currentDone && folder_.size() > 1) {
+        const ptrdiff_t reach = ptrdiff_t(overlay_.stripCapacity() / 2) + 2;
+        for (ptrdiff_t d = 0; d <= reach; ++d) {
+            for (const ptrdiff_t i : {ptrdiff_t(folder_.index()) + d, ptrdiff_t(folder_.index()) - d}) {
+                if (i < 0 || i >= ptrdiff_t(folder_.size()) || (d == 0 && i != ptrdiff_t(folder_.index())))
+                    continue;
+                const std::wstring& path = folder_.at(size_t(i));
+                if (!cache_->full(path) && !thumbs_.contains(path) && !noThumb_.contains(path) && !errors_.contains(path))
+                    jobs.push_back({path, DecodeKind::Thumbnail, 100 + int(d)});
+            }
+        }
+    }
     cache_->setProtected(std::move(keep));
     scheduler_->setJobs(std::move(jobs));
 }
 
 void App::onDecoded() {
     for (auto& out : scheduler_->takeResults()) {
+        if (out.kind == DecodeKind::Thumbnail) {
+            try {
+                if (out.skipped || !out.error.empty() || out.frames.empty())
+                    noThumb_.insert(out.path);
+                else
+                    thumbs_[out.path] = std::make_shared<GpuImage>(*gpu_, out.frames, out.info);
+            } catch (...) {
+                noThumb_.insert(out.path);
+            }
+            continue;
+        }
         if (out.kind == DecodeKind::Preview && (out.skipped || !out.error.empty())) {
             // Un fallo de la vista previa no importa: la decodificación completa decide.
             noPreview_.insert(out.path);
@@ -309,6 +440,8 @@ void App::onDecoded() {
             cache_->put(out.path, out.kind == DecodeKind::Preview,
                         out.tiled ? std::make_shared<GpuImage>(*gpu_, std::move(out.tiled), out.info)
                                   : std::make_shared<GpuImage>(*gpu_, out.frames, out.info));
+            if (out.kind == DecodeKind::Full)
+                stamps_[out.path] = StampOf(out.path);
             if (bench_ && out.path == currentPath_ && benchPhase_ == 0)
                 benchDetail_ += std::format("{}: decode={:.1f} upload={:.1f} at={:.1f}; ",
                                             out.kind == DecodeKind::Preview ? "preview" : "full", out.ms,
@@ -318,6 +451,14 @@ void App::onDecoded() {
                 errors_[out.path] = L"No se pudo subir la imagen a la GPU.";
         }
     }
+    // Las miniaturas lejanas se descartan (cada una son ~0,3 MB de VRAM).
+    if (thumbs_.size() > 400) {
+        std::unordered_set<std::wstring> window;
+        const size_t index = folder_.index();
+        for (size_t i = index > 100 ? index - 100 : 0; i < std::min(folder_.size(), index + 100); ++i)
+            window.insert(folder_.at(i));
+        std::erase_if(thumbs_, [&](const auto& entry) { return !window.contains(entry.first); });
+    }
     showCurrent();
 }
 
@@ -326,6 +467,21 @@ void App::onFolderChanged() {
     errors_.clear();
     noPreview_.clear();
     tooBigToPrefetch_.clear();
+    noThumb_.clear();
+    // Imágenes modificadas en disco desde que se decodificaron: fuera de la caché para recargarlas.
+    for (auto it = stamps_.begin(); it != stamps_.end();) {
+        if (StampOf(it->first) == it->second) {
+            ++it;
+            continue;
+        }
+        cache_->remove(it->first);
+        thumbs_.erase(it->first);
+        if (it->first == viewPath_)
+            viewPath_.clear();  // puede cambiar de tamaño: se reajusta la vista
+        if (it->first == infoPath_)
+            infoPath_.clear();
+        it = stamps_.erase(it);
+    }
     if (folder_.empty()) {
         currentPath_.clear();
         displayed_.reset();
@@ -343,15 +499,26 @@ void App::render() {
     // Sin nada que mostrar todavía (primera carga en curso) no se encola un frame vacío.
     if (!renderer_ || (!displayed_ && message_.empty()))
         return;
+    const double now = Now();
+    updateLayout();
+    if (fadeFrom_ && !fading(now))
+        fadeFrom_.reset();
+    prepareOverlay(now);
     bool ok = false;
     try {
-        ok = renderer_->render(makeScene());
+        ok = renderer_->render(makeScene(now));
     } catch (...) {
     }
     if (!ok) {
         onDeviceLost();
         return;
     }
+    // Próximo cambio de la interfaz sin intervención (ocultarse, retirar un aviso).
+    const double wake = overlay_.nextWake(now);
+    if (wake > 0)
+        SetTimer(window_.hwnd(), kChromeTimer, UINT(wake * 1000) + 16, nullptr);
+    else
+        KillTimer(window_.hwnd(), kChromeTimer);
     if (bench_ && benchPhase_ == 5) {
         ++progressiveFrames_;
         if (!renderer_->tilesPending()) {
@@ -361,12 +528,171 @@ void App::render() {
     }
 }
 
-Scene App::makeScene() const {
+void App::prepareOverlay(double now) {
+    OverlayModel& m = overlayModel_;
+    m.hasImage = !currentPath_.empty();
+    m.fullscreen = window_.isFullscreen();
+    m.title = FileName(currentPath_);
+    m.subtitle = describe();
+    m.loading = !currentPath_.empty() && !errors_.contains(currentPath_) &&
+                (displayedPath_ != currentPath_ || displayedIsPreview_);
+
+    // Tira: la actual en el centro y tantas vecinas como quepan.
+    m.strip.clear();
+    if (folder_.size() > 1) {
+        const ptrdiff_t half = ptrdiff_t(overlay_.stripCapacity() / 2);
+        const ptrdiff_t index = ptrdiff_t(folder_.index());
+        for (ptrdiff_t i = std::max<ptrdiff_t>(0, index - half); i <= std::min(ptrdiff_t(folder_.size()) - 1, index + half); ++i) {
+            const std::wstring& path = folder_.at(size_t(i));
+            ThumbnailSlot slot;
+            slot.index = size_t(i);
+            slot.current = i == index;
+            const auto thumb = thumbs_.find(path);
+            if (thumb != thumbs_.end())
+                slot.image = thumb->second.get();
+            else if (path == displayedPath_ && displayed_)
+                slot.image = displayed_.get();
+            else if (const auto full = cache_->full(path))
+                slot.image = full.get();
+            m.strip.push_back(slot);
+        }
+    }
+
+    if (overlay_.infoVisible()) {
+        if (infoPath_ != currentPath_ || (displayed_ && displayedPath_ == currentPath_ && infoRows_.size() < 3))
+            buildInfo();
+        m.info = infoRows_;
+    }
+    overlayAnimating_ = overlay_.update(m, now);
+}
+
+// Datos del panel de información: archivo, imagen y, si hay, EXIF de la cámara.
+void App::buildInfo() {
+    infoPath_ = currentPath_;
+    infoRows_.clear();
+    if (currentPath_.empty())
+        return;
+    auto& rows = infoRows_;
+    rows.emplace_back(L"Archivo", FileName(currentPath_));
+    if (!folder_.empty())
+        rows.emplace_back(L"Posición", std::format(L"{} de {}", folder_.index() + 1, folder_.size()));
+    if (displayed_ && displayedPath_ == currentPath_) {
+        const auto& info = displayed_->info();
+        const bool swap = info.orientation >= 5;
+        const uint32_t w = swap ? info.height : info.width, h = swap ? info.width : info.height;
+        std::wstring format = info.format;
+        if (info.hdr)
+            format += L" · HDR → SDR";
+        if (displayed_->frameCount() > 1)
+            format += std::format(L" · {} fotogramas", displayed_->frameCount());
+        if (displayed_->tiled())
+            format += L" · teselada";
+        rows.emplace_back(L"Formato", format);
+        rows.emplace_back(L"Dimensiones", std::format(L"{} × {} px ({:.1f} MP)", w, h, double(w) * h / 1e6));
+    }
+    WIN32_FILE_ATTRIBUTE_DATA attributes{};
+    if (GetFileAttributesExW(currentPath_.c_str(), GetFileExInfoStandard, &attributes)) {
+        const double bytes = double((uint64_t(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow);
+        rows.emplace_back(L"Tamaño", bytes >= 1 << 20 ? std::format(L"{:.1f} MB", bytes / (1 << 20))
+                                                       : std::format(L"{:.0f} KB", bytes / 1024));
+        SYSTEMTIME utc{}, local{};
+        if (FileTimeToSystemTime(&attributes.ftLastWriteTime, &utc) && SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local))
+            rows.emplace_back(L"Modificado", std::format(L"{:02}/{:02}/{} {:02}:{:02}", local.wDay, local.wMonth, local.wYear,
+                                                         local.wHour, local.wMinute));
+    }
+
+    MappedFile file;
+    ExifSummary exif;
+    if (!file.open(currentPath_) || !SafeFindExif(file.bytes(), exif))
+        return;
+    std::string camera = exif.model;
+    if (!exif.make.empty() && exif.model.rfind(exif.make, 0) != 0)
+        camera = exif.make + " " + exif.model;
+    if (!camera.empty())
+        rows.emplace_back(L"Cámara", Widen(camera));
+    if (!exif.lens.empty())
+        rows.emplace_back(L"Objetivo", Widen(exif.lens));
+    if (exif.dateTaken.size() >= 16)  // "AAAA:MM:DD HH:MM:SS"
+        rows.emplace_back(L"Fecha de captura", Widen(exif.dateTaken.substr(8, 2) + "/" + exif.dateTaken.substr(5, 2) + "/" +
+                                                     exif.dateTaken.substr(0, 4) + " " + exif.dateTaken.substr(11, 5)));
+    std::wstring exposure;
+    if (exif.exposure > 0)
+        exposure = exif.exposure < 1 ? std::format(L"1/{:.0f} s", 1 / exif.exposure) : std::format(L"{:g} s", exif.exposure);
+    if (exif.fNumber > 0)
+        exposure += std::format(L"{}f/{:.1f}", exposure.empty() ? L"" : L" · ", exif.fNumber);
+    if (exif.iso > 0)
+        exposure += std::format(L"{}ISO {}", exposure.empty() ? L"" : L" · ", exif.iso);
+    if (!exposure.empty())
+        rows.emplace_back(L"Exposición", exposure);
+    if (exif.focal > 0)
+        rows.emplace_back(L"Distancia focal", std::format(L"{:g} mm", exif.focal));
+}
+
+void App::performAction(const Overlay::Hit& hit) {
+    switch (hit.action) {
+    case UiAction::Previous: navigate(-1); break;
+    case UiAction::Next: navigate(+1); break;
+    case UiAction::RotateLeft: view_.rotate(-1); viewChanged(); break;
+    case UiAction::RotateRight: view_.rotate(1); viewChanged(); break;
+    case UiAction::FitToggle: view_.toggleFitActual(); viewChanged(); break;
+    case UiAction::Delete: deleteCurrent(); break;
+    case UiAction::Info: overlay_.toggleInfo(); render(); break;
+    case UiAction::Help: overlay_.toggleHelp(); render(); break;
+    case UiAction::Fullscreen: window_.toggleFullscreen(); render(); break;
+    case UiAction::Thumbnail:
+        direction_ = hit.index < folder_.index() ? -1 : 1;
+        navigateTo(hit.index);
+        break;
+    case UiAction::None: break;
+    }
+}
+
+// A la papelera (recuperable). Sin FOF_NOCONFIRMATION: si la unidad no tiene papelera, Windows
+// pregunta antes de borrar definitivamente. FOFX_ADDUNDORECORD permite deshacerlo con Ctrl+Z en el Explorador.
+void App::deleteCurrent() {
+    if (currentPath_.empty())
+        return;
+    const std::wstring path = currentPath_;
+    auto operation = wil::CoCreateInstanceNoThrow<IFileOperation>(CLSID_FileOperation);
+    wil::com_ptr<IShellItem> item;
+    BOOL aborted = FALSE;
+    const bool ok = operation && SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(item.put()))) &&
+                    SUCCEEDED(operation->SetOperationFlags(FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD)) &&
+                    SUCCEEDED(operation->SetOwnerWindow(window_.hwnd())) &&
+                    SUCCEEDED(operation->DeleteItem(item.get(), nullptr)) && SUCCEEDED(operation->PerformOperations()) &&
+                    SUCCEEDED(operation->GetAnyOperationsAborted(&aborted)) && !aborted &&
+                    GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+    if (!ok) {
+        overlay_.showToast(L"No se pudo enviar a la papelera", Now());
+        render();
+        return;
+    }
+    overlay_.showToast(std::format(L"«{}» enviado a la papelera", FileName(path)), Now());
+    cache_->remove(path);
+    thumbs_.erase(path);
+    stamps_.erase(path);
+    onFolderChanged();  // la siguiente ocupa su lugar
+}
+
+Scene App::makeScene(double now) const {
     Scene scene;
+    scene.overlay = &overlay_;
+    scene.overlayModel = &overlayModel_;
+    scene.now = now;
     scene.image = displayed_.get();
     scene.frame = displayed_ && frame_ < displayed_->frameCount() ? frame_ : 0;
-    scene.transform = view_.transform();
+    const auto offset = D2D1::Matrix3x2F::Translation(0, contentTop_);
+    scene.transform = view_.transform() * offset;
     scene.zoom = view_.zoom();
+    scene.top = contentTop_;
+    if (fadeFrom_ && fading(now)) {
+        const float t = std::clamp(float((now - fadeStart_) / kFadeSeconds), 0.0f, 1.0f);
+        scene.fade = t * t * (3 - 2 * t);  // smoothstep
+        scene.fadeFrom = fadeFrom_.get();
+        scene.fadeFrame = fadeFrame_;
+        scene.fadeTransform = fadeTransform_ * offset;
+        scene.fadeZoom = fadeZoom_;
+    }
     scene.message = message_;
     scene.background = background();
     return scene;
@@ -390,30 +716,46 @@ void App::viewChanged() {
     updateTitle();
 }
 
-void App::updateTitle() {
-    std::wstring title = L"Visor";
-    if (!currentPath_.empty()) {
-        const std::wstring position =
-            folder_.empty() ? std::wstring() : std::format(L"{}/{} — ", folder_.index() + 1, folder_.size());
-        if (displayed_ && displayedPath_ == currentPath_) {
-            const auto& info = displayed_->info();
-            const wchar_t* state = !displayedIsPreview_            ? L""
-                                   : errors_.contains(currentPath_) ? L" (solo vista reducida)"
-                                                                    : L" (cargando…)";
-            std::wstring frames = info.hdr ? L" · HDR→SDR" : L"";
-            if (displayed_->frameCount() > 1)
-                frames += std::format(L" · {} fotogramas{}", displayed_->frameCount(),
-                                     info.truncatedAnimation ? L" (recortada por memoria)" : L"");
-            // Dimensiones tal como se ven, con la orientación EXIF aplicada.
-            const bool swap = info.orientation >= 5;
-            title = std::format(L"{} — {}{} {}×{}{} — {:.0f} %{} — Visor", FileName(currentPath_), position,
-                                info.format, swap ? info.height : info.width, swap ? info.width : info.height, frames,
-                                view_.zoom() * 100.0f, state);
-        } else {
-            title = std::format(L"{} — {}Visor", FileName(currentPath_), position);
-        }
+std::wstring App::describe() const {
+    if (currentPath_.empty())
+        return {};
+    std::wstring text;
+    if (displayed_ && displayedPath_ == currentPath_) {
+        const auto& info = displayed_->info();
+        // Dimensiones tal como se ven, con la orientación EXIF aplicada.
+        const bool swap = info.orientation >= 5;
+        text = std::format(L"{} · {}×{}", info.format, swap ? info.height : info.width, swap ? info.width : info.height);
+        if (info.hdr)
+            text += L" · HDR→SDR";
+        if (displayed_->frameCount() > 1)
+            text += std::format(L" · {} fotogramas{}", displayed_->frameCount(),
+                                info.truncatedAnimation ? L" (recortada por memoria)" : L"");
+    } else if (const auto error = errors_.find(currentPath_); error != errors_.end()) {
+        text = error->second;
     }
+    if (!folder_.empty())
+        text += std::format(L"{}{}/{}", text.empty() ? L"" : L" · ", folder_.index() + 1, folder_.size());
+    if (displayed_ && displayedPath_ == currentPath_) {
+        text += std::format(L" · {:.0f} %", view_.zoom() * 100.0f);
+        if (displayedIsPreview_)
+            text += errors_.contains(currentPath_) ? L" (solo vista reducida)" : L" (cargando…)";
+    } else if (!errors_.contains(currentPath_)) {
+        text += L" · cargando…";
+    }
+    return text;
+}
+
+void App::updateTitle() {
+    const std::wstring title =
+        currentPath_.empty() ? L"Visor" : std::format(L"{} — {} — Visor", FileName(currentPath_), describe());
     SetWindowTextW(window_.hwnd(), title.c_str());
+}
+
+bool App::stripReady() const {
+    return std::ranges::all_of(overlayModel_.strip, [&](const ThumbnailSlot& slot) {
+        const std::wstring& path = folder_.at(slot.index);
+        return slot.image || noThumb_.contains(path) || errors_.contains(path);
+    });
 }
 
 // --bench: tiempo hasta la vista previa y hasta la imagen completa, y después
@@ -439,7 +781,8 @@ void App::benchStep() {
         // Todos los tiles llegaron por la vía normal: el volcado no sube ninguno más.
         benchDetail_ += std::format("progressive_frames={} progressive_ms={:.1f}; ", progressiveFrames_,
                                     MsSince(progressiveStart_));
-        benchDetail_ += renderer_->renderToFile(makeScene(), dumpPath_) ? "dump=ok" : "dump=error";
+        prepareOverlay(Now());
+        benchDetail_ += renderer_->renderToFile(makeScene(Now()), dumpPath_) ? "dump=ok" : "dump=error";
         return finish(-1);
     }
     if (benchPhase_ == 0) {
@@ -457,23 +800,8 @@ void App::benchStep() {
                 benchDetail_ += std::format("format={} frames={} orientation={} size={}x{}; ",
                                             std::string(format.begin(), format.end()), displayed_->frameCount(),
                                             info.orientation, info.width, info.height);
-                if (!dumpPath_.empty()) {
-                    if (dumpZoom_ > 0)
-                        view_.setZoomImmediately(dumpZoom_);
-                    if (dumpProgressive_) {
-                        // El bucle principal sigue dibujando mientras queden tiles; render() avisa al acabar.
-                        benchPhase_ = 5;
-                        progressiveStart_ = Clock::now();
-                        render();
-                        return;
-                    }
-                    Scene scene = makeScene();
-                    scene.allTiles = true;
-                    const auto dumpStart = Clock::now();
-                    benchDetail_ += renderer_->renderToFile(scene, dumpPath_) ? "dump=ok" : "dump=error";
-                    benchDetail_ += std::format(" (render={:.1f} ms)", MsSince(dumpStart));
-                    return finish(-1);
-                }
+                if (!dumpPath_.empty())
+                    benchPhase_ = 7;  // volcado (con la interfaz, tras cargar las miniaturas)
             }
         }
         if (benchPhase_ == 0 && errors_.contains(currentPath_)) {
@@ -483,9 +811,31 @@ void App::benchStep() {
             const std::wstring& error = errors_[currentPath_];
             benchDetail_ += "error=" + std::string(error.begin(), error.end());
             if (displayed_ && displayedPath_ == currentPath_ && !dumpPath_.empty())
-                benchDetail_ += renderer_->renderToFile(makeScene(), dumpPath_) ? "; dump=preview" : "; dump=error";
+                benchDetail_ += renderer_->renderToFile(makeScene(Now()), dumpPath_) ? "; dump=preview" : "; dump=error";
             return finish(-1);
         }
+    }
+    if (benchPhase_ == 7) {
+        prepareOverlay(Now());
+        if (showUi_ && !stripReady())
+            return;  // se vuelve a intentar al llegar cada miniatura
+        benchPhase_ = 1;
+        if (dumpZoom_ > 0)
+            view_.setZoomImmediately(dumpZoom_);
+        if (dumpProgressive_) {
+            // El bucle principal sigue dibujando mientras queden tiles; render() avisa al acabar.
+            benchPhase_ = 5;
+            progressiveStart_ = Clock::now();
+            render();
+            return;
+        }
+        prepareOverlay(Now());
+        Scene scene = makeScene(Now());
+        scene.allTiles = true;
+        const auto dumpStart = Clock::now();
+        benchDetail_ += renderer_->renderToFile(scene, dumpPath_) ? "dump=ok" : "dump=error";
+        benchDetail_ += std::format(" (render={:.1f} ms)", MsSince(dumpStart));
+        return finish(-1);
     }
     if (benchPhase_ == 1) {
         const size_t next = folder_.index() + 1;
@@ -509,7 +859,15 @@ void App::benchStep() {
 }
 
 LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    LRESULT frameResult = 0;
+    if (window_.frameMessage(hwnd, msg, wp, lp, frameResult))
+        return frameResult;
     switch (msg) {
+    case WM_ACTIVATE:
+        overlay_.setActive(LOWORD(wp) != WA_INACTIVE);
+        render();
+        break;
+
     case WM_SIZE:
         syncAnimation();  // pausa la animación mientras está minimizada
         if (renderer_ && wp != SIZE_MINIMIZED) {
@@ -518,7 +876,7 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } catch (...) {
                 onDeviceLost();
             }
-            view_.setViewport(float(LOWORD(lp)), float(HIWORD(lp)));
+            updateLayout();
             viewChanged();
         }
         return 0;
@@ -535,6 +893,7 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const auto* rc = reinterpret_cast<const RECT*>(lp);
         if (renderer_)
             renderer_->setDpi(HIWORD(wp));
+        overlay_.setDpi(HIWORD(wp));
         SetWindowPos(hwnd, nullptr, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
@@ -551,25 +910,54 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         ScreenToClient(hwnd, &p);
         const float notches = float(GET_WHEEL_DELTA_WPARAM(wp)) / WHEEL_DELTA;
-        view_.zoomAt(std::pow(1.25f, notches), {float(p.x), float(p.y)});
+        view_.zoomAt(std::pow(1.25f, notches), {float(p.x), float(p.y) - contentTop_});
         viewChanged();
         return 0;
     }
 
-    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDOWN: {
+        // Un clic en la interfaz (botón o miniatura) no empieza un arrastre.
+        const Overlay::Hit hit = overlay_.hitTest({float(GET_X_LPARAM(lp)), float(GET_Y_LPARAM(lp))});
+        if (hit.action != UiAction::None) {
+            performAction(hit);
+            return 0;
+        }
         SetCapture(hwnd);
         dragging_ = true;
         lastMouse_ = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         return 0;
+    }
 
-    case WM_MOUSEMOVE:
+    case WM_MOUSEMOVE: {
+        const POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (!trackingMouse_) {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+            trackingMouse_ = TrackMouseEvent(&track);
+        }
+        const bool changed = overlay_.onMouseMove({float(p.x), float(p.y)}, Now());
         if (dragging_) {
-            const POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             view_.pan(float(p.x - lastMouse_.x), float(p.y - lastMouse_.y));
             lastMouse_ = p;
             render();
+        } else if (changed) {
+            render();
         }
         return 0;
+    }
+
+    case WM_MOUSELEAVE:
+        trackingMouse_ = false;
+        if (overlay_.onMouseLeave())
+            render();
+        return 0;
+
+    case WM_SETCURSOR:
+        // En pantalla completa, con la interfaz oculta, también se oculta el cursor.
+        if (LOWORD(lp) == HTCLIENT && window_.isFullscreen() && !overlay_.chromeVisible()) {
+            SetCursor(nullptr);
+            return TRUE;
+        }
+        break;
 
     case WM_LBUTTONUP:
         ReleaseCapture();
@@ -579,10 +967,17 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         dragging_ = false;
         return 0;
 
-    case WM_LBUTTONDBLCLK:
+    case WM_LBUTTONDBLCLK: {
+        // El segundo clic de un doble clic sobre un botón cuenta como otra pulsación.
+        const Overlay::Hit hit = overlay_.hitTest({float(GET_X_LPARAM(lp)), float(GET_Y_LPARAM(lp))});
+        if (hit.action != UiAction::None) {
+            performAction(hit);
+            return 0;
+        }
         view_.toggleFitActual();
         viewChanged();
         return 0;
+    }
 
     case WM_XBUTTONUP:
         navigate(GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? -1 : 1);
@@ -645,13 +1040,43 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             render();
             break;
         case VK_ESCAPE:
-            if (window_.isFullscreen()) {
+            if (overlay_.helpVisible()) {
+                overlay_.toggleHelp();
+                render();
+            } else if (window_.isFullscreen()) {
                 window_.toggleFullscreen();
                 render();
             }
             break;
+        case 'I':
+            overlay_.toggleInfo();
+            render();
+            break;
+        case 'H':
+        case VK_F1:
+            overlay_.toggleHelp();
+            render();
+            break;
+        case VK_DELETE:
+            deleteCurrent();
+            break;
         }
         return 0;
+    }
+
+    case WM_COPYDATA: {
+        // Otra instancia de Visor nos pasa un archivo (instancia única). Las ventanas de prueba no aceptan.
+        const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lp);
+        if (bench_ || !data || data->dwData != kCopyOpenFile || data->cbData < sizeof(wchar_t) ||
+            data->cbData % sizeof(wchar_t))
+            return FALSE;
+        std::wstring path(static_cast<const wchar_t*>(data->lpData), data->cbData / sizeof(wchar_t));
+        path.erase(std::find(path.begin(), path.end(), L'\0'), path.end());
+        openFile(path);
+        if (IsIconic(hwnd))
+            ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        return TRUE;
     }
 
     case WM_DROPFILES: {
@@ -676,6 +1101,9 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, kBenchTimer);
             benchPhase_ = 4;
             benchStep();
+        } else if (wp == kChromeTimer) {
+            KillTimer(hwnd, kChromeTimer);
+            render();  // la interfaz empieza a ocultarse o el aviso a desvanecerse
         }
         return 0;
 

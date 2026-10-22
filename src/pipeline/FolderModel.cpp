@@ -31,7 +31,8 @@ void FolderModel::open(const std::wstring& filePath, HWND notify, UINT message) 
     // Cambia de carpeta: el vigilante anterior se detiene y se une.
     watcher_ = std::jthread([directory = directory_, notify, message](std::stop_token stop) {
         wil::unique_hfind_change change(
-            FindFirstChangeNotificationW(directory.c_str(), FALSE, FILE_NOTIFY_CHANGE_FILE_NAME));
+            FindFirstChangeNotificationW(directory.c_str(), FALSE,
+                                         FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE));
         if (!change)
             return;
         wil::unique_event stopEvent(wil::EventOptions::ManualReset);

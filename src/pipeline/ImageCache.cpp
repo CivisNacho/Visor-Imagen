@@ -39,6 +39,14 @@ void ImageCache::setProtected(std::vector<std::wstring> paths) {
     evict();
 }
 
+void ImageCache::remove(const std::wstring& path) {
+    const auto it = entries_.find(path);
+    if (it == entries_.end())
+        return;
+    used_ -= it->second.bytes();
+    entries_.erase(it);
+}
+
 void ImageCache::clear() {
     entries_.clear();
     used_ = 0;

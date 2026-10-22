@@ -8,6 +8,8 @@
 #include <string_view>
 
 class GpuImage;
+class Overlay;
+struct OverlayModel;
 
 struct Scene {
     const GpuImage* image = nullptr;
@@ -16,7 +18,18 @@ struct Scene {
     float zoom = 1.0f;
     D2D1_COLOR_F background{};
     std::wstring_view message;
+    float top = 0;          // la imagen se dibuja por debajo de esta y (barra de título)
+    // Fundido: la imagen anterior debajo, opaca, y la nueva encima con opacidad `fade` (< 1).
+    const GpuImage* fadeFrom = nullptr;
+    size_t fadeFrame = 0;
+    D2D1_MATRIX_3X2_F fadeTransform = D2D1::Matrix3x2F::Identity();
+    float fadeZoom = 1.0f;
+    float fade = 1.0f;
     bool allTiles = false;  // subir todos los tiles visibles en este fotograma (volcados de prueba)
+    // Interfaz encima de la imagen (opcional).
+    const Overlay* overlay = nullptr;
+    const OverlayModel* overlayModel = nullptr;
+    double now = 0;
 };
 
 // Swap chain flip-model presentado mediante DirectComposition.

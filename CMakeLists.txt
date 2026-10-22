@@ -77,6 +77,7 @@ add_executable(Visor WIN32
   src/render/Renderer.cpp
   src/render/TilePyramid.cpp
   src/view/ViewState.cpp
+  src/ui/Overlay.cpp
   src/pipeline/MappedFile.cpp
   src/pipeline/DecodeScheduler.cpp
   src/pipeline/ImageCache.cpp

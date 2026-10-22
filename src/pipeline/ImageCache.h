@@ -19,6 +19,8 @@ public:
     // Una imagen completa sustituye a su vista previa.
     void put(const std::wstring& path, bool isPreview, std::shared_ptr<GpuImage> image);
     void setProtected(std::vector<std::wstring> paths);
+    // El archivo cambió en disco: se descarta para volver a decodificarlo.
+    void remove(const std::wstring& path);
     void clear();
 
     uint64_t budget() const { return budget_; }

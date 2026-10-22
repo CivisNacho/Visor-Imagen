@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <optional>
 
 namespace {
@@ -103,6 +104,66 @@ void DecodeFrames(const GpuDevice& gpu, IDecoder& decoder, const std::optional<Y
     }
 }
 
+constexpr uint32_t kThumbnailSize = 256;
+constexpr uint64_t kMaxThumbnailSourcePixels = 64'000'000;
+
+// Miniatura: decodifica a la menor escala que aún cubre kThumbnailSize (en RAM, no en la textura,
+// porque hay que leerla para reducirla), promedia por áreas a ≤ 256 px y la deja en una staging.
+void MakeThumbnail(const GpuDevice& gpu, IDecoder& decoder, DecodeOutput& out, const std::stop_token& stop) {
+    uint32_t denominator = 1;
+    while (denominator * 2 <= decoder.maxScaleDenominator() && !out.info.animated &&
+           ScaledSize(out.info.width, denominator * 2) >= kThumbnailSize &&
+           ScaledSize(out.info.height, denominator * 2) >= kThumbnailSize)
+        denominator *= 2;
+    const uint32_t sw = ScaledSize(out.info.width, denominator), sh = ScaledSize(out.info.height, denominator);
+    if (uint64_t(sw) * sh > kMaxThumbnailSourcePixels) {
+        out.skipped = true;  // gigante sin decodificación reducida: la tira muestra un hueco
+        return;
+    }
+    std::vector<uint8_t> pixels(size_t(sw) * sh * 4);
+    const DecodeTarget source{pixels.data(), sw * 4};
+    uint32_t delay = 0;
+    const bool ok = out.info.animated ? SafeDecodeNextFrame(decoder, source, delay, stop) == FrameResult::Frame
+                                      : SafeDecode(decoder, source, denominator, stop);
+    if (!ok) {
+        out.error = L"Sin miniatura.";
+        return;
+    }
+
+    const float fit = std::min(1.0f, float(kThumbnailSize) / float(std::max(sw, sh)));
+    const uint32_t tw = std::max(1u, uint32_t(sw * fit + 0.5f)), th = std::max(1u, uint32_t(sh * fit + 0.5f));
+    StagingFrame frame;
+    frame.width = tw;
+    frame.height = th;
+    frame.planes.push_back(gpu.createStaging(tw, th));
+    uint32_t pitch = 0;
+    auto* data = static_cast<uint8_t*>(gpu.map(frame.planes[0], pitch));
+    if (!data) {
+        out.error = L"Sin miniatura.";
+        return;
+    }
+    auto unmap = wil::scope_exit([&] { gpu.unmap(frame.planes[0]); });
+    std::vector<uint8_t> row(size_t(tw) * 4);
+    for (uint32_t y = 0; y < th; ++y) {
+        const uint32_t y0 = y * sh / th, y1 = std::max(y0 + 1, (y + 1) * sh / th);
+        for (uint32_t x = 0; x < tw; ++x) {
+            const uint32_t x0 = x * sw / tw, x1 = std::max(x0 + 1, (x + 1) * sw / tw);
+            uint32_t sum[4] = {};
+            for (uint32_t sy = y0; sy < y1; ++sy) {
+                const uint8_t* p = pixels.data() + (size_t(sy) * sw + x0) * 4;
+                for (uint32_t sx = x0; sx < x1; ++sx, p += 4)
+                    sum[0] += p[0], sum[1] += p[1], sum[2] += p[2], sum[3] += p[3];
+            }
+            const uint32_t n = (x1 - x0) * (y1 - y0);
+            for (int c = 0; c < 4; ++c)
+                row[size_t(x) * 4 + c] = uint8_t((sum[c] + n / 2) / n);
+        }
+        std::memcpy(data + size_t(y) * pitch, row.data(), row.size());
+    }
+    unmap.reset();
+    out.frames.push_back(std::move(frame));
+}
+
 // Archivo → decodificador → textura staging mapeada. Se ejecuta en un hilo de trabajo.
 DecodeOutput Run(const GpuDevice& gpu, const DecodeJob& job, const std::stop_token& stop) {
     DecodeOutput out;
@@ -120,6 +181,8 @@ DecodeOutput Run(const GpuDevice& gpu, const DecodeJob& job, const std::stop_tok
             out.skipped = true;  // el formato no escala: ni siquiera se lee la cabecera
         } else if (!SafeReadInfo(*decoder, out.info)) {
             out.error = L"El archivo está dañado o usa una variante no soportada.";
+        } else if (job.kind == DecodeKind::Thumbnail) {
+            MakeThumbnail(gpu, *decoder, out, stop);
         } else {
             uint32_t denominator = 1;
             if (job.kind == DecodeKind::Preview && out.info.animated) {

@@ -2,6 +2,7 @@
 
 #include "render/GpuImage.h"
 #include "render/YuvConverter.h"
+#include "ui/Overlay.h"
 
 #include <dxgi1_3.h>
 #include <wincodec.h>
@@ -190,13 +191,51 @@ void Renderer::draw(const Scene& scene) {
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
     dc->Clear(scene.background);
 
+    // Reducción: cúbica de alta calidad sobre el mip más cercano (residuo <= 2x).
+    // Ampliación: cúbica hasta 400 %, luego píxeles nítidos.
+    const auto modeFor = [](float zoom) {
+        return zoom < 1.0f   ? D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+               : zoom < 4.0f ? D2D1_INTERPOLATION_MODE_CUBIC
+                             : D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+    };
+    const auto bounds = [](const GpuImage* image) {
+        return D2D1::RectF(0.0f, 0.0f, float(image->width()), float(image->height()));
+    };
+    const bool clipped = scene.top > 0 && (scene.image || scene.fadeFrom);
+    if (clipped)  // la barra de título queda libre (Mica)
+        dc->PushAxisAlignedClip(D2D1::RectF(0, scene.top, float(width_), float(height_)), D2D1_ANTIALIAS_MODE_ALIASED);
+
+    const bool fading = scene.fadeFrom && scene.image && scene.fade < 1.0f;
+    if (fading) {
+        // La anterior se desvanece fuera de la nueva y sigue opaca bajo ella, para que el fundido no
+        // deje ver el fondo a medio camino.
+        const auto dest = bounds(scene.fadeFrom);
+        ID2D1Bitmap1* bitmap = scene.fadeFrom->levelFor(scene.fadeZoom, scene.fadeFrame);
+        const auto mode = modeFor(scene.fadeZoom);
+        dc->SetTransform(scene.fadeTransform);
+        dc->DrawBitmap(bitmap, &dest, 1.0f - scene.fade, mode, nullptr, nullptr);
+        const auto m = *D2D1::Matrix3x2F::ReinterpretBaseType(&scene.transform);
+        const auto newDest = bounds(scene.image);
+        float x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+        for (const auto corner : {D2D1::Point2F(0, 0), D2D1::Point2F(newDest.right, 0), D2D1::Point2F(0, newDest.bottom),
+                                  D2D1::Point2F(newDest.right, newDest.bottom)}) {
+            const auto p = m.TransformPoint(corner);
+            x0 = std::min(x0, p.x), x1 = std::max(x1, p.x), y0 = std::min(y0, p.y), y1 = std::max(y1, p.y);
+        }
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        dc->PushAxisAlignedClip(D2D1::RectF(x0, y0, x1, y1), D2D1_ANTIALIAS_MODE_ALIASED);
+        dc->SetTransform(scene.fadeTransform);
+        dc->DrawBitmap(bitmap, &dest, 1.0f, mode, nullptr, nullptr);
+        dc->PopAxisAlignedClip();
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                             D2D1::IdentityMatrix(), scene.fade),
+                      nullptr);
+    }
+
     if (scene.image) {
-        // Reducción: cúbica de alta calidad sobre el mip más cercano (residuo <= 2x).
-        // Ampliación: cúbica hasta 400 %, luego píxeles nítidos.
-        const D2D1_INTERPOLATION_MODE mode = scene.zoom < 1.0f    ? D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
-                                             : scene.zoom < 4.0f ? D2D1_INTERPOLATION_MODE_CUBIC
-                                                                 : D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
-        const auto dest = D2D1::RectF(0.0f, 0.0f, float(scene.image->width()), float(scene.image->height()));
+        const auto mode = modeFor(scene.zoom);
+        const auto dest = bounds(scene.image);
         dc->SetTransform(scene.transform);
         dc->DrawBitmap(scene.image->levelFor(scene.zoom, scene.frame), &dest, 1.0f, mode, nullptr, nullptr);
         // Imagen teselada: sobre la vista general, los tiles del nivel que toca. Se suben pocos por
@@ -207,10 +246,21 @@ void Renderer::draw(const Scene& scene) {
                                                     scene.zoom, mode, budget);
         }
     }
+    if (fading) {
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        dc->PopLayer();
+    }
+    if (clipped) {
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        dc->PopAxisAlignedClip();
+    }
 
     if (!scene.message.empty()) {
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
         dc->DrawText(scene.message.data(), UINT32(scene.message.size()), textFormat_.get(),
-                     D2D1::RectF(0.0f, 0.0f, float(width_), float(height_)), textBrush_.get());
+                     D2D1::RectF(0.0f, scene.top, float(width_), float(height_)), textBrush_.get());
     }
+
+    if (scene.overlay && scene.overlayModel)
+        scene.overlay->draw(dc, gpu_.dwrite(), *scene.overlayModel, scene.now);
 }

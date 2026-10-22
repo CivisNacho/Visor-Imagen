@@ -23,7 +23,9 @@ public:
 
     // Avanza la animación suave hacia el zoom/paneo de destino; devuelve true mientras siga en movimiento.
     bool animate(float dtSeconds);
-    bool animating() const { return dispZoom_ != zoom_ || dispPan_.x != pan_.x || dispPan_.y != pan_.y; }
+    bool animating() const {
+        return dispZoom_ != zoom_ || dispPan_.x != pan_.x || dispPan_.y != pan_.y || dispAngle_ != angle_;
+    }
 
     float zoom() const { return dispZoom_; }
     // Imagen (píxeles de origen) → pantalla (píxeles físicos).
@@ -34,7 +36,11 @@ private:
     float rotatedHeight() const { return quarter_ & 1 ? iw_ : ih_; }
     float fitZoom() const;
     void clampPan();
-    void snap() { dispZoom_ = zoom_; dispPan_ = pan_; }
+    void snap() {
+        dispZoom_ = zoom_;
+        dispPan_ = pan_;
+        angle_ = dispAngle_ = 90.0f * float(quarter_);  // normalizado: el ángulo no crece sin límite
+    }
 
     float rawWidth_ = 0, rawHeight_ = 0;  // tal como está almacenada
     uint8_t orientation_ = 1;
@@ -45,5 +51,7 @@ private:
     float dispZoom_ = 1.0f;  // lo que se dibuja (converge al destino)
     D2D1_POINT_2F dispPan_{};
     int quarter_ = 0;      // giros de 90° en sentido horario
+    float angle_ = 0;      // destino del giro en grados (continuo, con signo)
+    float dispAngle_ = 0;  // el que se dibuja
     bool fitMode_ = true;
 };

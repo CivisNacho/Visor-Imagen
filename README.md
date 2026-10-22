@@ -73,6 +73,25 @@ Las imágenes vecinas (±2) se precargan en VRAM: pasar a la siguiente cuesta un
 | `0` / `1` | Ajustar / 100 % |
 | `+` / `-` | Zoom |
 | `F` / `F11`, `Esc` | Pantalla completa |
+| `I` | Panel de información (archivo, imagen y EXIF de la cámara) |
+| `F1` / `H` | Atajos de teclado |
+| `Supr` | Enviar a la papelera (recuperable; Ctrl+Z en el Explorador lo deshace) |
+
+### Interfaz
+
+La barra de título es propia: sobre Mica muestra el nombre, el formato, la posición y el zoom, y los
+botones de acción (anterior/siguiente, girar, ajustar, papelera, información, atajos, pantalla
+completa) van junto a minimizar, maximizar y cerrar, que siguen siendo los de Windows (con Snap
+Layouts). El resto de la barra arrastra la ventana y el doble clic la maximiza. La imagen se dibuja
+debajo. En pantalla completa la barra pasa a flotar sobre la imagen y se oculta sola.
+
+Al mover el ratón aparece una tira de miniaturas de la carpeta; se oculta con un fundido tras 2 s
+sin movimiento (en pantalla completa también el cursor). Las miniaturas se generan en segundo plano
+a ≤ 256 px, con escalado DCT en JPEG y muestreo en PSD. El paso de una imagen a otra se hace con un
+fundido breve (140 ms) y el zoom, el paneo y los giros se animan con suavidad.
+
+Al abrir un archivo con Visor ya abierto, se muestra en esa ventana (instancia única); con
+`--new-window` se abre otra. Si la imagen que se ve cambia en disco, se vuelve a cargar.
 
 ## Benchmark
 
@@ -101,7 +120,8 @@ Para ejecutarlos, la carpeta `VC\Tools\MSVC\<versión>\bin\Hostx64\x64` debe est
 ## Pruebas visuales
 
 Con `--zoom Z` (p. ej. `--zoom 1` para el 100 %) el volcado se hace con ese zoom, centrado y con
-todos los tiles visibles subidos. Con `--progressive` los tiles los sube el bucle normal de la
+todos los tiles visibles subidos. `--show-ui`, `--show-info` y `--show-help` muestran la interfaz
+(esperando a que estén las miniaturas), el panel de información o los atajos. Con `--progressive` los tiles los sube el bucle normal de la
 aplicación (8 por fotograma) y el volcado se hace al terminar, indicando cuántos fotogramas hicieron falta.
 
 `Visor.exe --dump salida.png <archivo>` dibuja la imagen fuera de pantalla (sin ventana visible ni

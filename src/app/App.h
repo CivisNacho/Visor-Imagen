@@ -7,6 +7,7 @@
 #include "render/GpuDevice.h"
 #include "render/GpuImage.h"
 #include "render/Renderer.h"
+#include "ui/Overlay.h"
 #include "view/ViewState.h"
 
 #include <chrono>
@@ -15,9 +16,17 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 class App {
 public:
+    // Tamaño y fecha de escritura al decodificar: si cambian en disco, se vuelve a cargar.
+    struct FileStamp {
+        uint64_t size = 0, written = 0;
+        bool operator==(const FileStamp&) const = default;
+    };
+
     int run(HINSTANCE instance, int showCommand, std::span<const std::wstring> args);
     LRESULT handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
@@ -35,10 +44,20 @@ private:
     void onDecoded();
     void onFolderChanged();
     void render();
-    Scene makeScene() const;
+    // Recalcula lo que muestra la interfaz y avanza sus fundidos.
+    void prepareOverlay(double now);
+    void buildInfo();
+    void performAction(const Overlay::Hit& hit);
+    void deleteCurrent();
+    std::wstring describe() const;  // «JPEG · 3840×2400 · 3/15 · 40 %»
+    bool stripReady() const;
+    Scene makeScene(double now) const;
     void syncAnimation();
     D2D1_COLOR_F background() const;
     void viewChanged();
+    // Barra de título y zona de la imagen bajo ella (al cambiar tamaño, DPI o pantalla completa).
+    void updateLayout();
+    bool fading(double now) const;
     void updateTitle();
     void benchStep();
 
@@ -61,10 +80,31 @@ private:
     std::wstring message_;
     int direction_ = 1;
 
+    // Fundido breve al pasar de una imagen a otra: la anterior, tal como se veía, debajo.
+    std::shared_ptr<GpuImage> fadeFrom_;
+    D2D1_MATRIX_3X2_F fadeTransform_{};
+    float fadeZoom_ = 1;
+    size_t fadeFrame_ = 0;
+    double fadeStart_ = 0;
+    float contentTop_ = 0, layoutWidth_ = -1, layoutHeight_ = -1;  // última disposición aplicada
+
+    // Interfaz.
+    Overlay overlay_;
+    OverlayModel overlayModel_;
+    bool overlayAnimating_ = false;
+    std::unordered_map<std::wstring, std::shared_ptr<GpuImage>> thumbs_;  // miniaturas de la tira
+    std::unordered_set<std::wstring> noThumb_;
+    std::wstring infoPath_;  // imagen para la que se calculó el panel de información
+    std::vector<std::pair<std::wstring, std::wstring>> infoRows_;
+    std::unordered_map<std::wstring, FileStamp> stamps_;
+
     bool dragging_ = false;
+    bool trackingMouse_ = false;
     POINT lastMouse_{};
     int deviceResets_ = 0;
 
+    bool newWindow_ = false;  // --new-window: no reutilizar una ventana ya abierta
+    bool showUi_ = false, showInfo_ = false, showHelp_ = false;  // pruebas con --dump
     bool bench_ = false;
     std::wstring dumpPath_;
     float dumpZoom_ = 0;

@@ -5,12 +5,20 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <wil/result.h>
+#include <windowsx.h>
+
+#include <algorithm>
 
 namespace {
 // Definidos a mano para no depender de la versión del SDK.
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmSystemBackdropType = 38;
 constexpr int kBackdropMainWindow = 2;  // Mica
+
+// Grosor del borde de redimensionado (el que queda fuera de pantalla al maximizar).
+int FrameThickness(UINT dpi) {
+    return GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+}
 }  // namespace
 
 void Window::create(HINSTANCE instance, App* app) {
@@ -31,6 +39,8 @@ void Window::create(HINSTANCE instance, App* app) {
     THROW_LAST_ERROR_IF_NULL(hwnd_);
     DragAcceptFiles(hwnd_, TRUE);
     applyBackdrop();
+    // Recalcula el área cliente con el marco propio (sin la barra de título estándar).
+    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
 
 void Window::applyBackdrop() {
@@ -39,10 +49,70 @@ void Window::applyBackdrop() {
     const int backdrop = kBackdropMainWindow;
     // Falla en Windows 10: se usa un fondo sólido.
     backdrop_ = SUCCEEDED(DwmSetWindowAttribute(hwnd_, kDwmSystemBackdropType, &backdrop, sizeof(backdrop)));
-    if (backdrop_) {
-        const MARGINS margins{-1, -1, -1, -1};
-        DwmExtendFrameIntoClientArea(hwnd_, &margins);
+    // El marco se extiende siempre: así DWM dibuja los botones de sistema sobre nuestra barra.
+    const MARGINS margins{-1, -1, -1, -1};
+    DwmExtendFrameIntoClientArea(hwnd_, &margins);
+}
+
+Window::Caption Window::caption() const {
+    if (fullscreen_ || !hwnd_)
+        return {};
+    const UINT dpi = GetDpiForWindow(hwnd_);
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    Caption result{float(MulDiv(32, int(dpi), 96)), float(client.right - MulDiv(3 * 46, int(dpi), 96))};
+    // Posición real de los botones de DWM, en coordenadas de ventana → de cliente.
+    RECT bounds{};
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd_, DWMWA_CAPTION_BUTTON_BOUNDS, &bounds, sizeof(bounds))) &&
+        bounds.bottom > bounds.top) {
+        RECT window{};
+        POINT origin{0, 0};
+        GetWindowRect(hwnd_, &window);
+        ClientToScreen(hwnd_, &origin);
+        result.buttonsLeft = float(bounds.left - (origin.x - window.left));
+        result.height = std::max(result.height, float(bounds.bottom - (origin.y - window.top)));
     }
+    return result;
+}
+
+bool Window::frameMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& result) const {
+    if (fullscreen_)
+        return false;
+    // Botones de sistema (incluido el menú de diseños al pasar sobre maximizar).
+    if (DwmDefWindowProc(hwnd, msg, wp, lp, &result))
+        return true;
+    const UINT dpi = GetDpiForWindow(hwnd);
+
+    if (msg == WM_NCCALCSIZE && wp) {
+        // Bordes laterales e inferior estándar; arriba nada: la barra de título la dibuja la app.
+        auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
+        const LONG top = params->rgrc[0].top;
+        DefWindowProcW(hwnd, msg, wp, lp);
+        params->rgrc[0].top = top;
+        if (IsZoomed(hwnd))  // maximizada, el borde superior queda fuera de la pantalla
+            params->rgrc[0].top += FrameThickness(dpi);
+        result = 0;
+        return true;
+    }
+
+    if (msg == WM_NCHITTEST) {
+        result = DefWindowProcW(hwnd, msg, wp, lp);  // bordes laterales e inferior
+        if (result != HTCLIENT)
+            return true;
+        POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        ScreenToClient(hwnd, &p);
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const int frame = FrameThickness(dpi);
+        if (!IsZoomed(hwnd) && p.y < frame) {  // el borde superior ya no lo pone el marco estándar
+            result = p.x < 2 * frame ? HTTOPLEFT : p.x >= client.right - 2 * frame ? HTTOPRIGHT : HTTOP;
+            return true;
+        }
+        if (float(p.y) < caption().height)
+            result = interactive_ && interactive_(p) ? HTCLIENT : HTCAPTION;
+        return true;
+    }
+    return false;
 }
 
 void Window::toggleFullscreen() {

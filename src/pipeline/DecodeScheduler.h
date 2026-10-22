@@ -13,7 +13,8 @@
 #include <thread>
 #include <vector>
 
-enum class DecodeKind { Preview, Full };
+// Thumbnail: miniatura de ≤ 256 px para la tira (decodificación reducida si el formato lo permite).
+enum class DecodeKind { Preview, Full, Thumbnail };
 
 struct DecodeJob {
     std::wstring path;

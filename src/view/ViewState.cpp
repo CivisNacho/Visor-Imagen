@@ -1,5 +1,7 @@
 #include "view/ViewState.h"
 
+#include "view/Orientation.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -17,6 +19,7 @@ void ViewState::setImage(uint32_t width, uint32_t height, uint8_t orientation) {
     iw_ = swap ? rawHeight_ : rawWidth_;
     ih_ = swap ? rawWidth_ : rawHeight_;
     quarter_ = 0;
+    angle_ = 0;
     fit();
     snap();
 }
@@ -39,8 +42,9 @@ bool ViewState::animate(float dt) {
     dispZoom_ *= std::pow(zoom_ / dispZoom_, k);
     dispPan_.x += (pan_.x - dispPan_.x) * k;
     dispPan_.y += (pan_.y - dispPan_.y) * k;
+    dispAngle_ += (angle_ - dispAngle_) * k;
     if (std::fabs(std::log(zoom_ / dispZoom_)) < 0.0005f && std::fabs(pan_.x - dispPan_.x) < 0.05f &&
-        std::fabs(pan_.y - dispPan_.y) < 0.05f)
+        std::fabs(pan_.y - dispPan_.y) < 0.05f && std::fabs(angle_ - dispAngle_) < 0.05f)
         snap();  // llega exacto: el 100 % queda nítido
     return animating();
 }
@@ -109,16 +113,15 @@ void ViewState::pan(float dx, float dy) {
 void ViewState::rotate(int quarterTurns) {
     const int turns = ((quarterTurns % 4) + 4) % 4;
     quarter_ = (quarter_ + turns) & 3;
+    angle_ += 90.0f * float(quarterTurns);  // con signo: la animación gira en el sentido pedido
     if (fitMode_) {
-        fit();
-        snap();
+        fit();  // zoom y ángulo se animan juntos
         return;
     }
     // El paneo gira con la imagen alrededor del centro de la vista.
     for (int i = 0; i < turns; ++i)
         pan_ = {-pan_.y, pan_.x};
     clampPan();
-    snap();
 }
 
 void ViewState::clampPan() {
@@ -131,18 +134,14 @@ void ViewState::clampPan() {
 D2D1_MATRIX_3X2_F ViewState::transform() const {
     using M = D2D1::Matrix3x2F;
     // Rotación exacta (sin el error de sin/cos) para que D2D siga en el camino alineado a ejes.
+    // Mientras se anima un giro, rotación general; al llegar, la exacta.
     static const float cosTable[4] = {1, 0, -1, 0};
     static const float sinTable[4] = {0, 1, 0, -1};
-    const M rotation(cosTable[quarter_], sinTable[quarter_], -sinTable[quarter_], cosTable[quarter_], 0, 0);
+    const M rotation = dispAngle_ != angle_
+                           ? M::Rotation(dispAngle_)
+                           : M(cosTable[quarter_], sinTable[quarter_], -sinTable[quarter_], cosTable[quarter_], 0, 0);
 
-    // Orientación EXIF como matriz exacta (x' = x·m11 + y·m21, y' = x·m12 + y·m22):
-    // 2 espejo H, 3 180°, 4 espejo V, 5 transpuesta, 6 90° horario, 7 transversa, 8 90° antihorario.
-    static const float orientTable[9][4] = {
-        {1, 0, 0, 1}, {1, 0, 0, 1},  {-1, 0, 0, 1}, {-1, 0, 0, -1}, {1, 0, 0, -1},
-        {0, 1, 1, 0}, {0, 1, -1, 0}, {0, -1, -1, 0}, {0, -1, 1, 0},
-    };
-    const float* o = orientTable[orientation_];
-    const M orient(o[0], o[1], o[2], o[3], 0, 0);
+    const M orient = OrientationMatrix(orientation_);
 
     M m = M::Translation(-rawWidth_ / 2, -rawHeight_ / 2) * orient * rotation * M::Scale(dispZoom_, dispZoom_) *
           M::Translation(vw_ / 2 + dispPan_.x, vh_ / 2 + dispPan_.y);
