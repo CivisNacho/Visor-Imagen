@@ -8,9 +8,15 @@ MappedFile::~MappedFile() {
 bool MappedFile::open(const std::wstring& path) {
     file_.reset(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
-    if (!file_)
-        return false;
+    return file_ && map();
+}
 
+bool MappedFile::open(HANDLE file) {
+    file_.reset(file);
+    return file_ && map();
+}
+
+bool MappedFile::map() {
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(file_.get(), &size) || size.QuadPart <= 0)
         return false;

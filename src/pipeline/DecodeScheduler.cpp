@@ -106,11 +106,13 @@ DecodeOutput Run(const GpuDevice& gpu, const DecodeJob& job, const std::stop_tok
     const auto start = Clock::now();
     try {
         MappedFile file;
-        auto decoder = file.open(job.path) ? CreateDecoder(file.bytes()) : nullptr;
+        auto decoder = file.open(job.path) ? CreateDecoder(file.bytes(), file.handle()) : nullptr;
         if (!file.bytes().data()) {
             out.error = L"No se pudo abrir el archivo.";
         } else if (!decoder) {
             out.error = L"Formato no soportado todavía.";
+        } else if (job.kind == DecodeKind::Preview && decoder->maxScaleDenominator() < 4) {
+            out.skipped = true;  // el formato no escala: ni siquiera se lee la cabecera
         } else if (!SafeReadInfo(*decoder, out.info)) {
             out.error = L"El archivo está dañado o usa una variante no soportada.";
         } else {

@@ -25,6 +25,7 @@ private:
     void createGraphics();
     void onDeviceLost();
     void openFile(const std::wstring& path);
+    void prewarmIsolation();
     void openDialog();
     void navigate(int delta);
     void navigateTo(size_t index);

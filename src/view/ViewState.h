@@ -19,7 +19,11 @@ public:
     void pan(float dx, float dy);
     void rotate(int quarterTurns);
 
-    float zoom() const { return zoom_; }
+    // Avanza la animación suave hacia el zoom/paneo de destino; devuelve true mientras siga en movimiento.
+    bool animate(float dtSeconds);
+    bool animating() const { return dispZoom_ != zoom_ || dispPan_.x != pan_.x || dispPan_.y != pan_.y; }
+
+    float zoom() const { return dispZoom_; }
     // Imagen (píxeles de origen) → pantalla (píxeles físicos).
     D2D1_MATRIX_3X2_F transform() const;
 
@@ -28,13 +32,16 @@ private:
     float rotatedHeight() const { return quarter_ & 1 ? iw_ : ih_; }
     float fitZoom() const;
     void clampPan();
+    void snap() { dispZoom_ = zoom_; dispPan_ = pan_; }
 
     float rawWidth_ = 0, rawHeight_ = 0;  // tal como está almacenada
     uint8_t orientation_ = 1;
     float iw_ = 0, ih_ = 0;               // ya orientada
     float vw_ = 0, vh_ = 0;
-    float zoom_ = 1.0f;
-    D2D1_POINT_2F pan_{};  // desplazamiento del centro de la imagen respecto al centro de la vista
+    float zoom_ = 1.0f;    // destino
+    D2D1_POINT_2F pan_{};  // destino: desplazamiento del centro de la imagen respecto al centro de la vista
+    float dispZoom_ = 1.0f;  // lo que se dibuja (converge al destino)
+    D2D1_POINT_2F dispPan_{};
     int quarter_ = 0;      // giros de 90° en sentido horario
     bool fitMode_ = true;
 };

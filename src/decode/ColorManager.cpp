@@ -2,6 +2,9 @@
 
 #include <lcms2.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstring>
 
 namespace {
@@ -49,6 +52,36 @@ std::unique_ptr<ColorTransform> ColorTransform::Create(std::span<const uint8_t> 
     return std::unique_ptr<ColorTransform>(new ColorTransform(transform));
 }
 
+std::unique_ptr<ColorTransform> ColorTransform::CreateFromPrimaries(Primaries primaries) {
+    if (primaries == Primaries::Bt709)
+        return nullptr;
+    static const cmsCIExyYTRIPLE p3{{0.680, 0.320, 1}, {0.265, 0.690, 1}, {0.150, 0.060, 1}};
+    static const cmsCIExyYTRIPLE bt2020{{0.708, 0.292, 1}, {0.170, 0.797, 1}, {0.131, 0.046, 1}};
+    const cmsCIExyY d65{0.3127, 0.3290, 1};
+    const cmsFloat64Number srgbCurve[5] = {2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045};
+    cmsToneCurve* curve = cmsBuildParametricToneCurve(nullptr, 4, srgbCurve);
+    if (!curve)
+        return nullptr;
+    cmsToneCurve* curves[3] = {curve, curve, curve};
+    const Profile source(cmsCreateRGBProfile(&d65, primaries == Primaries::DisplayP3 ? &p3 : &bt2020, curves));
+    cmsFreeToneCurve(curve);
+    const Profile srgb(cmsCreate_sRGBProfile());
+    if (!source || !srgb)
+        return nullptr;
+    cmsHTRANSFORM transform = cmsCreateTransform(source.get(), TYPE_RGBA_8, srgb.get(), TYPE_BGRA_8,
+                                                 INTENT_PERCEPTUAL, cmsFLAGS_COPY_ALPHA);
+    return transform ? std::unique_ptr<ColorTransform>(new ColorTransform(transform)) : nullptr;
+}
+
+std::unique_ptr<ColorTransform> ColorTransform::CreateLab() {
+    const Profile lab(cmsCreateLab4Profile(nullptr));
+    const Profile srgb(cmsCreate_sRGBProfile());
+    if (!lab || !srgb)
+        return nullptr;
+    cmsHTRANSFORM transform = cmsCreateTransform(lab.get(), TYPE_Lab_8, srgb.get(), TYPE_BGRA_8, INTENT_PERCEPTUAL, 0);
+    return transform ? std::unique_ptr<ColorTransform>(new ColorTransform(transform)) : nullptr;
+}
+
 ColorTransform::~ColorTransform() {
     cmsDeleteTransform(handle_);
 }
@@ -70,6 +103,78 @@ void NaiveCmykToBgra(const uint8_t* src, uint8_t* dst, uint32_t width, bool inve
         dst[2] = uint8_t((c * k + 127) / 255);
         dst[3] = 255;
     }
+}
+
+uint8_t LinearToSrgb8(float value) {
+    static const auto table = [] {
+        std::array<uint8_t, 4096> t{};
+        for (size_t i = 0; i < t.size(); ++i) {
+            const float c = float(i) / float(t.size() - 1);
+            const float s = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f;
+            t[i] = uint8_t(std::lround(s * 255));
+        }
+        return t;
+    }();
+    if (!(value > 0))  // también NaN
+        return 0;
+    return table[size_t(std::min(value, 1.0f) * float(table.size() - 1) + 0.5f)];
+}
+
+float ToneMapHdr(float m, float peakWhite) {
+    constexpr float knee = 0.75f;
+    if (m <= knee)
+        return m;
+    const float w = (peakWhite - knee) / (1 - knee);
+    const float t = (m - knee) / (1 - knee);
+    return knee + (1 - knee) * t * (1 + t / (w * w)) / (1 + t);
+}
+
+HdrToSdr::HdrToSdr(Transfer transfer, Primaries primaries, float peakNits)
+    : transfer_(transfer), eotf_(4096) {
+    peakWhite_ = std::max(1.0f, (transfer == Transfer::Hlg ? 1000.0f : peakNits) / kSdrWhiteNits);
+    // Las mismas matrices (luz lineal → BT.709) que YuvConverter.
+    static const float identity[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    static const float bt2020[3][3] = {{1.6605f, -0.5876f, -0.0728f}, {-0.1246f, 1.1329f, -0.0083f}, {-0.0182f, -0.1006f, 1.1187f}};
+    static const float p3[3][3] = {{1.2249f, -0.2247f, 0.0f}, {-0.0420f, 1.0419f, 0.0f}, {-0.0197f, -0.0786f, 1.0979f}};
+    const auto& gamut = primaries == Primaries::Bt2020 ? bt2020 : primaries == Primaries::DisplayP3 ? p3 : identity;
+    std::memcpy(gamut_, gamut, sizeof(gamut_));
+
+    for (size_t i = 0; i < eotf_.size(); ++i) {
+        const double e = double(i) / double(eotf_.size() - 1);
+        double linear;
+        if (transfer == Transfer::Pq) {  // SMPTE ST 2084 → nits / 203
+            const double m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+            const double p = std::pow(e, 1 / m2);
+            linear = std::pow(std::max(p - c1, 0.0) / (c2 - c3 * p), 1 / m1) * 10000.0 / kSdrWhiteNits;
+        } else if (transfer == Transfer::Hlg) {  // OETF inversa: luz de escena; la OOTF va por píxel
+            const double a = 0.17883277, b = 0.28466892, c = 0.55991073;
+            linear = e <= 0.5 ? e * e / 3 : (std::exp((e - c) / a) + b) / 12;
+        } else {
+            linear = e <= 0.04045 ? e / 12.92 : std::pow((e + 0.055) / 1.055, 2.4);
+        }
+        eotf_[i] = float(linear);
+    }
+}
+
+void HdrToSdr::convert(float r, float g, float b, uint8_t* bgr) const {
+    const auto lookup = [&](float v) { return eotf_[size_t(std::clamp(v, 0.0f, 1.0f) * 4095.0f + 0.5f)]; };
+    float c[3] = {lookup(r), lookup(g), lookup(b)};
+    if (transfer_ == Transfer::Hlg) {
+        // OOTF de BT.2100 para una pantalla de 1000 nits (gamma 1.2), en múltiplos de 203 nits.
+        const float ys = 0.2627f * c[0] + 0.6780f * c[1] + 0.0593f * c[2];
+        const float k = std::pow(std::max(ys, 1e-6f), 0.2f) * (1000.0f / kSdrWhiteNits);
+        c[0] *= k, c[1] *= k, c[2] *= k;
+    }
+    float lin[3];
+    for (int row = 0; row < 3; ++row)
+        lin[row] = std::max(0.0f, gamut_[row][0] * c[0] + gamut_[row][1] * c[1] + gamut_[row][2] * c[2]);
+    if (const float m = std::max({lin[0], lin[1], lin[2]}); m > 0 && transfer_ != Transfer::Srgb) {
+        const float k = ToneMapHdr(m, peakWhite_) / m;
+        lin[0] *= k, lin[1] *= k, lin[2] *= k;
+    }
+    bgr[0] = LinearToSrgb8(lin[2]);
+    bgr[1] = LinearToSrgb8(lin[1]);
+    bgr[2] = LinearToSrgb8(lin[0]);
 }
 
 void PremultiplyBgra(uint8_t* p, uint32_t width) {

@@ -18,6 +18,7 @@ void ViewState::setImage(uint32_t width, uint32_t height, uint8_t orientation) {
     ih_ = swap ? rawWidth_ : rawHeight_;
     quarter_ = 0;
     fit();
+    snap();
 }
 
 void ViewState::setViewport(float width, float height) {
@@ -27,6 +28,21 @@ void ViewState::setViewport(float width, float height) {
         fit();
     else
         clampPan();
+    snap();
+}
+
+bool ViewState::animate(float dt) {
+    if (!animating())
+        return false;
+    // Suavizado exponencial independiente de la tasa de fotogramas; el zoom en escala logarítmica.
+    const float k = 1.0f - std::exp(-std::clamp(dt, 0.0f, 0.1f) * 16.0f);
+    dispZoom_ *= std::pow(zoom_ / dispZoom_, k);
+    dispPan_.x += (pan_.x - dispPan_.x) * k;
+    dispPan_.y += (pan_.y - dispPan_.y) * k;
+    if (std::fabs(std::log(zoom_ / dispZoom_)) < 0.0005f && std::fabs(pan_.x - dispPan_.x) < 0.05f &&
+        std::fabs(pan_.y - dispPan_.y) < 0.05f)
+        snap();  // llega exacto: el 100 % queda nítido
+    return animating();
 }
 
 float ViewState::fitZoom() const {
@@ -70,9 +86,16 @@ void ViewState::zoomAt(float factor, D2D1_POINT_2F p) {
 }
 
 void ViewState::pan(float dx, float dy) {
+    // Arrastrar sigue al cursor sin retardo: mueve destino y vista a la vez.
     pan_.x += dx;
     pan_.y += dy;
+    dispPan_.x += dx;
+    dispPan_.y += dy;
     clampPan();
+    const float mx = std::max(0.0f, (rotatedWidth() * dispZoom_ - vw_) / 2);
+    const float my = std::max(0.0f, (rotatedHeight() * dispZoom_ - vh_) / 2);
+    dispPan_.x = std::clamp(dispPan_.x, -mx, mx);
+    dispPan_.y = std::clamp(dispPan_.y, -my, my);
 }
 
 void ViewState::rotate(int quarterTurns) {
@@ -80,12 +103,14 @@ void ViewState::rotate(int quarterTurns) {
     quarter_ = (quarter_ + turns) & 3;
     if (fitMode_) {
         fit();
+        snap();
         return;
     }
     // El paneo gira con la imagen alrededor del centro de la vista.
     for (int i = 0; i < turns; ++i)
         pan_ = {-pan_.y, pan_.x};
     clampPan();
+    snap();
 }
 
 void ViewState::clampPan() {
@@ -111,8 +136,8 @@ D2D1_MATRIX_3X2_F ViewState::transform() const {
     const float* o = orientTable[orientation_];
     const M orient(o[0], o[1], o[2], o[3], 0, 0);
 
-    M m = M::Translation(-rawWidth_ / 2, -rawHeight_ / 2) * orient * rotation * M::Scale(zoom_, zoom_) *
-          M::Translation(vw_ / 2 + pan_.x, vh_ / 2 + pan_.y);
+    M m = M::Translation(-rawWidth_ / 2, -rawHeight_ / 2) * orient * rotation * M::Scale(dispZoom_, dispZoom_) *
+          M::Translation(vw_ / 2 + dispPan_.x, vh_ / 2 + dispPan_.y);
 
     // Alinea la esquina superior izquierda a píxel entero: nitidez perfecta al 100 %.
     const D2D1_POINT_2F corners[] = {{0, 0}, {rawWidth_, 0}, {0, rawHeight_}, {rawWidth_, rawHeight_}};

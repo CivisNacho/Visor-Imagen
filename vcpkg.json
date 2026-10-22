@@ -10,6 +10,11 @@
       "default-features": false,
       "features": ["dav1d"]
     },
+    {
+      "name": "libheif",
+      "default-features": false,
+      "features": ["libde265"]
+    },
     "libjpeg-turbo",
     "libjxl",
     "libspng",

@@ -9,7 +9,8 @@ if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
   endif()
   set(CMAKE_TOOLCHAIN_FILE "${_vcpkg_root}/scripts/buildsystems/vcpkg.cmake" CACHE FILEPATH "")
 endif()
-set(VCPKG_TARGET_TRIPLET "x64-windows-static-md" CACHE STRING "")
+set(VCPKG_OVERLAY_TRIPLETS "${CMAKE_CURRENT_SOURCE_DIR}/triplets" CACHE STRING "")
+set(VCPKG_TARGET_TRIPLET "x64-windows-visor" CACHE STRING "")
 
 project(Visor LANGUAGES CXX)
 
@@ -79,7 +80,9 @@ add_executable(Visor WIN32
   src/pipeline/DecodeScheduler.cpp
   src/pipeline/ImageCache.cpp
   src/pipeline/FolderModel.cpp
+  src/isolation/DecodeHost.cpp
   src/decode/Decoder.cpp
+  src/decode/SafeDecode.cpp
   src/decode/AvifDecoder.cpp
   src/decode/JxlImageDecoder.cpp
   src/decode/ColorManager.cpp
@@ -91,14 +94,21 @@ add_executable(Visor WIN32
   src/decode/WicDecoder.cpp
 )
 
-target_include_directories(Visor PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}")
+set(TURBOJPEG $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>)
+
+function(visor_defaults target)
+  target_include_directories(${target} PRIVATE src)
+  target_compile_definitions(${target} PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8 /MP /EHsc)
+endfunction()
+
+visor_defaults(Visor)
+target_include_directories(Visor PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 set_source_files_properties(src/render/Yuv.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
-target_compile_definitions(Visor PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_compile_options(Visor PRIVATE /W4 /permissive- /utf-8 /MP /EHsc)
 set_property(TARGET Visor PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 
 target_link_libraries(Visor PRIVATE
-  $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>
+  ${TURBOJPEG}
   $<IF:$<TARGET_EXISTS:spng::spng>,spng::spng,spng::spng_static>
   WIL::WIL
   WebP::webp WebP::webpdemux
@@ -108,3 +118,31 @@ target_link_libraries(Visor PRIVATE
   libjxl
   d3d11 dxgi d2d1 dwrite dcomp dwmapi shlwapi windowscodecs propsys
 )
+
+# Proceso aislado: decodificadores de mayor riesgo (parser PSD propio, libheif/libde265 en DLL).
+# Visor.exe nunca carga estas librerías.
+find_package(libheif CONFIG REQUIRED)
+set(DECODE_HOST_SOURCES
+  src/decode/PsdDecoder.cpp
+  src/decode/HeifDecoder.cpp
+  src/decode/ColorManager.cpp
+  src/decode/SafeDecode.cpp
+  src/pipeline/MappedFile.cpp
+)
+add_executable(VisorDecode WIN32 src/isolation/decode_main.cpp ${DECODE_HOST_SOURCES})
+visor_defaults(VisorDecode)
+set_property(TARGET VisorDecode PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+target_link_libraries(VisorDecode PRIVATE ${TURBOJPEG} lcms2::lcms2 heif WIL::WIL)
+add_dependencies(Visor VisorDecode)
+
+# Fuzzers (libFuzzer + AddressSanitizer de MSVC). Preset x64-fuzz, configuración Release.
+option(VISOR_FUZZ "Compilar los fuzzers" OFF)
+if(VISOR_FUZZ)
+  foreach(_fuzz IN ITEMS psd exif)
+    add_executable(fuzz_${_fuzz} fuzz/fuzz_${_fuzz}.cpp src/decode/PsdDecoder.cpp src/decode/ColorManager.cpp src/decode/Exif.cpp)
+    visor_defaults(fuzz_${_fuzz})
+    target_compile_options(fuzz_${_fuzz} PRIVATE /fsanitize=address /fsanitize=fuzzer /Zi)
+    target_link_options(fuzz_${_fuzz} PRIVATE /DEBUG /INCREMENTAL:NO)
+    target_link_libraries(fuzz_${_fuzz} PRIVATE ${TURBOJPEG} lcms2::lcms2)
+  endforeach()
+endif()

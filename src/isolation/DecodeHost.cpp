@@ -1,0 +1,291 @@
+#include "isolation/DecodeHost.h"
+
+#include <wil/result.h>
+
+#include <atomic>
+#include <cstring>
+#include <format>
+#include <string>
+
+namespace {
+
+constexpr DWORD kOpenTimeoutMs = 15'000;
+constexpr DWORD kDecodeTimeoutMs = 60'000;  // un decodificador colgado no bloquea el visor
+
+std::wstring HostPath() {
+    wchar_t path[MAX_PATH * 4];
+    const DWORD length = GetModuleFileNameW(nullptr, path, DWORD(std::size(path)));
+    std::wstring exe(path, length);
+    return exe.substr(0, exe.find_last_of(L'\\') + 1) + L"VisorDecode.exe";
+}
+
+// Copia del token del proceso sin privilegios y con nivel de integridad bajo: el hijo puede leer,
+// pero no escribir en los archivos del usuario ni en procesos de integridad media.
+wil::unique_handle LowIntegrityToken() {
+    wil::unique_handle token, restricted;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
+                          token.put()) ||
+        !CreateRestrictedToken(token.get(), DISABLE_MAX_PRIVILEGE, 0, nullptr, 0, nullptr, 0, nullptr, restricted.put()))
+        return {};
+    SID_IDENTIFIER_AUTHORITY authority = SECURITY_MANDATORY_LABEL_AUTHORITY;
+    PSID low = nullptr;
+    if (!AllocateAndInitializeSid(&authority, 1, SECURITY_MANDATORY_LOW_RID, 0, 0, 0, 0, 0, 0, 0, &low))
+        return {};
+    TOKEN_MANDATORY_LABEL label{{low, SE_GROUP_INTEGRITY}};
+    const BOOL ok = SetTokenInformation(restricted.get(), TokenIntegrityLevel, &label, sizeof(label) + GetLengthSid(low));
+    FreeSid(low);
+    return ok ? std::move(restricted) : wil::unique_handle{};
+}
+
+}  // namespace
+
+std::unique_ptr<HostProcess> HostProcess::Launch(HANDLE job) {
+    static std::atomic<uint32_t> counter;
+    const std::wstring name = std::format(L"\\\\.\\pipe\\visor-decode-{}-{}", GetCurrentProcessId(), counter++);
+    std::unique_ptr<HostProcess> host(new HostProcess());
+    host->pipe_.reset(CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                       PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1,
+                                       4096, 4096, 0, nullptr));
+    if (!host->pipe_)
+        return nullptr;
+    SECURITY_ATTRIBUTES inheritable{sizeof(inheritable), nullptr, TRUE};
+    wil::unique_hfile childEnd(
+        CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, &inheritable, OPEN_EXISTING, 0, nullptr));
+    if (!childEnd)
+        return nullptr;
+    OVERLAPPED connect{};
+    connect.hEvent = host->event_.get();
+    if (!ConnectNamedPipe(host->pipe_.get(), &connect) && GetLastError() != ERROR_PIPE_CONNECTED)
+        return nullptr;
+
+    const auto token = LowIntegrityToken();
+    if (!token)
+        return nullptr;
+
+    // Solo se hereda el extremo del pipe; mitigaciones y prohibición de crear procesos.
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 3, 0, &size);
+    std::vector<uint8_t> storage(size);
+    auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+    if (!InitializeProcThreadAttributeList(attributes, 3, 0, &size))
+        return nullptr;
+    auto deleteAttributes = wil::scope_exit([&] { DeleteProcThreadAttributeList(attributes); });
+    HANDLE inherited[] = {childEnd.get()};
+    DWORD64 mitigations = PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON |
+                          PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON |
+                          PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON |
+                          PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON |
+                          PROCESS_CREATION_MITIGATION_POLICY_STRICT_HANDLE_CHECKS_ALWAYS_ON |
+                          PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON;
+    DWORD childPolicy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+    if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, sizeof(inherited), nullptr, nullptr) ||
+        !UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &mitigations, sizeof(mitigations), nullptr, nullptr) ||
+        !UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &childPolicy, sizeof(childPolicy), nullptr, nullptr))
+        return nullptr;
+
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.lpAttributeList = attributes;
+    const std::wstring exe = HostPath();
+    std::wstring command = std::format(L"\"{}\" --pipe {}", exe, reinterpret_cast<uintptr_t>(childEnd.get()));
+    if (!CreateProcessAsUserW(token.get(), exe.c_str(), command.data(), nullptr, nullptr, TRUE,
+                              CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                              &startup.StartupInfo, &host->info_))
+        return nullptr;
+    if (!AssignProcessToJobObject(job, host->info_.hProcess)) {
+        TerminateProcess(host->info_.hProcess, 1);
+        return nullptr;
+    }
+    ResumeThread(host->info_.hThread);
+    return host;
+}
+
+HostProcess::~HostProcess() {
+    // Al cerrar el pipe el hijo sale solo; si estaba en mal estado ya se terminó en kill().
+    pipe_.reset();
+    if (alive_ && info_.hProcess && WaitForSingleObject(info_.hProcess, 200) == WAIT_TIMEOUT)
+        TerminateProcess(info_.hProcess, 0);
+}
+
+void HostProcess::kill() {
+    if (alive_ && info_.hProcess)
+        TerminateProcess(info_.hProcess, 1);
+    alive_ = false;
+}
+
+uint64_t HostProcess::share(HANDLE handle, DWORD access) const {
+    HANDLE remote = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), handle, info_.hProcess, &remote, access, FALSE,
+                         access ? 0 : DUPLICATE_SAME_ACCESS))
+        return 0;
+    return reinterpret_cast<uintptr_t>(remote);
+}
+
+bool HostProcess::transfer(void* data, DWORD size, bool write, ULONGLONG deadline, const std::stop_token* stop) {
+    auto* p = static_cast<uint8_t*>(data);
+    while (size > 0) {
+        OVERLAPPED overlapped{};
+        overlapped.hEvent = event_.get();
+        const BOOL started = write ? WriteFile(pipe_.get(), p, size, nullptr, &overlapped)
+                                   : ReadFile(pipe_.get(), p, size, nullptr, &overlapped);
+        if (!started && GetLastError() != ERROR_IO_PENDING)
+            return false;
+        while (WaitForSingleObject(event_.get(), 20) == WAIT_TIMEOUT) {
+            if ((stop && stop->stop_requested()) || GetTickCount64() > deadline ||
+                WaitForSingleObject(info_.hProcess, 0) == WAIT_OBJECT_0) {
+                DWORD ignored = 0;
+                CancelIoEx(pipe_.get(), &overlapped);
+                GetOverlappedResult(pipe_.get(), &overlapped, &ignored, TRUE);
+                return false;
+            }
+        }
+        DWORD done = 0;
+        if (!GetOverlappedResult(pipe_.get(), &overlapped, &done, FALSE) || done == 0)
+            return false;
+        p += done;
+        size -= done;
+    }
+    return true;
+}
+
+bool HostProcess::call(const HostRequest& request, HostReply& reply, DWORD timeoutMs, const std::stop_token* stop) {
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    HostRequest copy = request;
+    if (alive_ && transfer(&copy, sizeof(copy), true, deadline, stop) &&
+        transfer(&reply, sizeof(reply), false, deadline, stop) && reply.magic == kHostMagic)
+        return true;
+    kill();
+    return false;
+}
+
+HostPool& HostPool::Instance() {
+    static HostPool pool;
+    return pool;
+}
+
+HostPool::HostPool() {
+    job_.reset(CreateJobObjectW(nullptr, nullptr));
+    THROW_LAST_ERROR_IF(!job_);
+    // Se matan al cerrar el visor, sin diálogos de error, con memoria acotada y sin acceso a la UI.
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION |
+                                              JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    limits.BasicLimitInformation.ActiveProcessLimit = kMaxHosts;
+    limits.ProcessMemoryLimit = SIZE_T(3) << 30;
+    THROW_IF_WIN32_BOOL_FALSE(SetInformationJobObject(job_.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)));
+    JOBOBJECT_BASIC_UI_RESTRICTIONS ui{JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS |
+                                       JOB_OBJECT_UILIMIT_EXITWINDOWS | JOB_OBJECT_UILIMIT_GLOBALATOMS |
+                                       JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_READCLIPBOARD |
+                                       JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS | JOB_OBJECT_UILIMIT_WRITECLIPBOARD};
+    THROW_IF_WIN32_BOOL_FALSE(SetInformationJobObject(job_.get(), JobObjectBasicUIRestrictions, &ui, sizeof(ui)));
+}
+
+std::unique_ptr<HostProcess> HostPool::acquire() {
+    std::unique_lock lock(mutex_);
+    available_.wait(lock, [&] { return !idle_.empty() || live_ < kMaxHosts; });
+    if (!idle_.empty()) {
+        auto host = std::move(idle_.back());
+        idle_.pop_back();
+        return host;
+    }
+    ++live_;
+    lock.unlock();
+    auto host = HostProcess::Launch(job_.get());
+    if (!host) {
+        lock.lock();
+        --live_;
+        available_.notify_one();
+    }
+    return host;
+}
+
+void HostPool::prewarm() {
+    {
+        std::lock_guard lock(mutex_);
+        if (!idle_.empty() || live_ >= kMaxHosts || prewarming_)
+            return;
+        prewarming_ = true;
+        ++live_;
+    }
+    prewarmer_ = std::jthread([this] {
+        auto host = HostProcess::Launch(job_.get());
+        std::lock_guard lock(mutex_);
+        prewarming_ = false;
+        if (host)
+            idle_.push_back(std::move(host));
+        else
+            --live_;
+        available_.notify_one();
+    });
+}
+
+void HostPool::release(std::unique_ptr<HostProcess> host) {
+    std::lock_guard lock(mutex_);
+    if (host && host->alive())
+        idle_.push_back(std::move(host));
+    else
+        --live_;
+    available_.notify_one();
+}
+
+IsolatedDecoder::~IsolatedDecoder() {
+    if (host_)
+        HostPool::Instance().release(std::move(host_));
+}
+
+bool IsolatedDecoder::readInfo(ImageInfo& info) {
+    host_ = HostPool::Instance().acquire();
+    if (!host_)
+        return false;
+    HostRequest request;
+    request.op = HostOp::Open;
+    request.handle = host_->share(file_, 0);
+    HostReply reply;
+    if (!request.handle || !host_->call(request, reply, kOpenTimeoutMs, nullptr) || !reply.ok)
+        return false;
+
+    width_ = reply.width;
+    height_ = reply.height;
+    maxDenominator_ = std::max(1u, reply.maxScaleDenominator);
+    info.width = width_;
+    info.height = height_;
+    info.hasAlpha = reply.hasAlpha;
+    info.orientation = reply.orientation >= 1 && reply.orientation <= 8 ? reply.orientation : 1;
+    info.hdr = reply.hdr;
+    switch (reply.format) {
+    case HostFormat::Psd: info.format = L"PSD"; break;
+    case HostFormat::Psb: info.format = L"PSB"; break;
+    case HostFormat::PsdThumbnail: info.format = L"PSD (miniatura: sin imagen compuesta)"; break;
+    case HostFormat::Heic: info.format = L"HEIC"; break;
+    default: info.format = L"aislado"; break;
+    }
+    return width_ > 0 && height_ > 0;
+}
+
+bool IsolatedDecoder::decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) {
+    if (!host_ || !host_->alive())
+        return false;
+    const uint32_t width = ScaledSize(width_, denominator);
+    const uint32_t height = ScaledSize(height_, denominator);
+    const uint64_t bytes = uint64_t(width) * height * 4;
+    wil::unique_handle section(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, DWORD(bytes >> 32),
+                                                  DWORD(bytes), nullptr));
+    if (!section)
+        return false;
+    HostRequest request;
+    request.op = HostOp::Decode;
+    request.handle = host_->share(section.get(), FILE_MAP_READ | FILE_MAP_WRITE);
+    request.denominator = denominator;
+    request.pitch = width * 4;
+    HostReply reply;
+    if (!request.handle || !host_->call(request, reply, kDecodeTimeoutMs, &stop) || !reply.ok)
+        return false;
+
+    const auto* view = static_cast<const uint8_t*>(MapViewOfFile(section.get(), FILE_MAP_READ, 0, 0, 0));
+    if (!view)
+        return false;
+    for (uint32_t y = 0; y < height; ++y)
+        std::memcpy(target.data + size_t(y) * target.pitch, view + size_t(y) * width * 4, size_t(width) * 4);
+    UnmapViewOfFile(view);
+    return true;
+}

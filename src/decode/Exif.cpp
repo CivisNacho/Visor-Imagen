@@ -23,7 +23,7 @@ uint8_t ExifOrientation(std::span<const uint8_t> tiff) {
     const uint32_t count = read16(ifd);
     for (uint32_t i = 0; i < count; ++i) {
         const size_t entry = ifd + 2 + size_t(i) * 12;
-        if (entry > tiff.size() - 12)
+        if (entry + 12 > tiff.size())  // sin restar: con bloques de < 12 bytes, size - 12 se desbordaba
             return 1;
         constexpr uint32_t kOrientationTag = 0x0112;
         constexpr uint32_t kShort = 3;

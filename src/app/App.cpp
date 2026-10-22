@@ -7,8 +7,11 @@
 #include <wil/result.h>
 #include <windowsx.h>
 
+#include "isolation/DecodeHost.h"
+
 #include <algorithm>
 #include <cmath>
+#include <cwctype>
 #include <format>
 
 namespace {
@@ -97,7 +100,27 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
     render();
 
     MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
+    auto lastTick = Clock::now();
+    for (;;) {
+        // Mientras el zoom/paneo se anima se procesan mensajes sin bloquear y se dibuja cada fotograma
+        // (Present espera a la tasa de refresco); en reposo se duerme en GetMessage.
+        const bool animating = view_.animating();
+        if (animating ? !PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE) : !GetMessageW(&msg, nullptr, 0, 0)) {
+            if (!animating)
+                break;
+            const auto now = Clock::now();
+            const float dt = std::chrono::duration<float>(now - lastTick).count();
+            lastTick = now;
+            const bool more = view_.animate(dt);
+            render();
+            if (!more)
+                updateTitle();
+            continue;
+        }
+        if (msg.message == WM_QUIT)
+            break;
+        if (!animating)
+            lastTick = Clock::now();
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -139,6 +162,22 @@ void App::openFile(const std::wstring& path) {
         return;
     currentPath_ = folder_.current();
     showCurrent();
+    prewarmIsolation();
+}
+
+// Si en la carpeta hay formatos que se decodifican en el proceso aislado, se lanza uno ya:
+// así la primera de esas imágenes no paga el arranque del proceso.
+void App::prewarmIsolation() {
+    for (size_t i = 0; i < folder_.size(); ++i) {
+        const std::wstring& path = folder_.at(i);
+        const size_t dot = path.find_last_of(L'.');
+        std::wstring ext = dot == std::wstring::npos ? L"" : path.substr(dot + 1);
+        std::ranges::transform(ext, ext.begin(), [](wchar_t c) { return wchar_t(std::towlower(c)); });
+        if (ext == L"psd" || ext == L"psb" || ext == L"heic" || ext == L"heif" || ext == L"hif") {
+            HostPool::Instance().prewarm();
+            return;
+        }
+    }
 }
 
 void App::openDialog() {
@@ -213,12 +252,15 @@ void App::showCurrent() {
 void App::scheduleJobs() {
     std::vector<DecodeJob> jobs;
     std::vector<std::wstring> keep{currentPath_};
-    if (!cache_->full(currentPath_) && !errors_.contains(currentPath_)) {
+    if (!cache_->full(currentPath_)) {
+        // La vista previa se mantiene aunque la completa haya fallado: en imágenes mayores que el
+        // límite de textura es lo único que se puede mostrar.
         RECT rc{};
         GetClientRect(window_.hwnd(), &rc);
         if (!cache_->preview(currentPath_) && !noPreview_.contains(currentPath_))
             jobs.push_back({currentPath_, DecodeKind::Preview, 0, UINT(rc.right), UINT(rc.bottom)});
-        jobs.push_back({currentPath_, DecodeKind::Full, 1});
+        if (!errors_.contains(currentPath_))
+            jobs.push_back({currentPath_, DecodeKind::Full, 1});
     }
     // Prefetch ±2, primero en la dirección en que se navega. Solo cuando la actual ya está
     // completa, para que no compita con ella por CPU, ancho de banda y GPU.
@@ -280,6 +322,7 @@ void App::onFolderChanged() {
     }
     currentPath_ = folder_.current();
     showCurrent();
+    prewarmIsolation();
 }
 
 void App::render() {
@@ -390,8 +433,13 @@ void App::benchStep() {
             }
         }
         if (benchPhase_ == 0 && errors_.contains(currentPath_)) {
+            // La completa falló (p. ej. demasiado grande): se espera a la vista reducida, si se pidió.
+            if (!cache_->preview(currentPath_) && !noPreview_.contains(currentPath_))
+                return;
             const std::wstring& error = errors_[currentPath_];
             benchDetail_ += "error=" + std::string(error.begin(), error.end());
+            if (displayed_ && displayedPath_ == currentPath_ && !dumpPath_.empty())
+                benchDetail_ += renderer_->renderToFile(makeScene(), dumpPath_) ? "; dump=preview" : "; dump=error";
             return finish(-1);
         }
     }

@@ -12,6 +12,9 @@ libjxl          BSD 3-Clause                          https://github.com/libjxl/
 Highway         Apache 2.0 / BSD 3-Clause             https://github.com/google/highway
 Brotli          MIT                                   https://github.com/google/brotli
 WIL             MIT                                   https://github.com/microsoft/wil
+libheif         LGPL-3.0 (DLL: heif.dll)              https://github.com/strukturag/libheif
+libde265        LGPL-3.0 (DLL: libde265.dll)          https://github.com/strukturag/libde265
 
-Previstas en fases posteriores:
-libheif (LGPL-3.0, enlazada como DLL), libde265 (LGPL-3.0, enlazada como DLL).
+libheif y libde265 se distribuyen como bibliotecas dinámicas sin modificar, cargadas solo por
+VisorDecode.exe: pueden sustituirse por otra versión compatible sin recompilar Visor. Su código
+fuente está en las direcciones indicadas (versiones del baseline de vcpkg en vcpkg.json).

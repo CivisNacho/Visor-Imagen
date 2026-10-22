@@ -1,8 +1,11 @@
 #pragma once
 
+#include "decode/Decoder.h"
+
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <vector>
 
 enum class ColorInput {
     Rgba8,          // con alfa (sin premultiplicar)
@@ -17,6 +20,10 @@ public:
     // nullptr si el perfil ya es sRGB, no corresponde al espacio de entrada o no es válido:
     // en ese caso los píxeles se usan tal cual (camino rápido).
     static std::unique_ptr<ColorTransform> Create(std::span<const uint8_t> icc, ColorInput input);
+    // RGBA8 con curva sRGB y primarios P3 o BT.2020 (perfil nclx de HEIF) → sRGB. nullptr para BT.709.
+    static std::unique_ptr<ColorTransform> CreateFromPrimaries(Primaries primaries);
+    // CIELAB de 8 bits (L 0–255, a/b con desplazamiento 128, como PSD) → sRGB.
+    static std::unique_ptr<ColorTransform> CreateLab();
     ~ColorTransform();
     ColorTransform(const ColorTransform&) = delete;
     ColorTransform& operator=(const ColorTransform&) = delete;
@@ -36,3 +43,29 @@ void NaiveCmykToBgra(const uint8_t* src, uint8_t* dst, uint32_t width, bool inve
 
 // BGRA sin premultiplicar → premultiplicado, in situ.
 void PremultiplyBgra(uint8_t* p, uint32_t width);
+
+// Luz lineal [0,1] → sRGB de 8 bits (tabla).
+uint8_t LinearToSrgb8(float value);
+
+// Blanco SDR de referencia (BT.2408) y pico supuesto sin metadatos CLLI, como la vía AVIF.
+inline constexpr float kSdrWhiteNits = 203.0f;
+inline constexpr float kDefaultPeakNits = 1000.0f;
+
+// Curva de tone-mapping común (la misma que ToneMap() en Yuv.hlsl): sobre el canal máximo,
+// intacta hasta la rodilla (75 % del blanco SDR) y Reinhard extendido hasta llevar peakWhite a 1.
+float ToneMapHdr(float maxChannel, float peakWhite);
+
+// HDR (PQ/HLG, gamas BT.2020/P3) → sRGB de 8 bits en la CPU, para decodificadores que entregan
+// RGB ya convertido desde YUV (HEIC). Mismo resultado que el shader de la vía AVIF.
+class HdrToSdr {
+public:
+    HdrToSdr(Transfer transfer, Primaries primaries, float peakNits);
+    // Valores codificados normalizados a [0,1] → B, G, R de 8 bits.
+    void convert(float r, float g, float b, uint8_t* bgr) const;
+
+private:
+    Transfer transfer_;
+    float peakWhite_;
+    float gamut_[3][3];
+    std::vector<float> eotf_;  // valor codificado → lineal (múltiplos del blanco SDR; HLG: escena)
+};

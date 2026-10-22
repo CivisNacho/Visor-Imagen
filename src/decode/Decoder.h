@@ -77,7 +77,8 @@ inline uint32_t NormalizeFrameDelay(uint32_t ms) {
 }
 
 // Elige el decodificador por la firma del archivo. nullptr si el formato no está soportado.
-std::unique_ptr<IDecoder> CreateDecoder(std::span<const uint8_t> bytes);
+// `file` es el handle del archivo proyectado, para entregárselo al proceso aislado.
+std::unique_ptr<IDecoder> CreateDecoder(std::span<const uint8_t> bytes, void* file);
 
 // Extensiones que se listan al navegar por una carpeta (en minúsculas, sin punto).
 bool IsSupportedExtension(std::wstring_view extension);

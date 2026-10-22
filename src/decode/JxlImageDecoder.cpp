@@ -1,42 +1,18 @@
 #include "decode/JxlImageDecoder.h"
 
+#include "decode/ColorManager.h"
+
 #include <jxl/cms.h>
 #include <jxl/decode.h>
 #include <jxl/resizable_parallel_runner.h>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <new>
 
 namespace {
 
 constexpr float kSdrIntensityTarget = 255.0f;
-constexpr float kSdrWhiteNits = 203.0f;     // BT.2408
-constexpr float kDefaultPeakNits = 1000.0f;  // como la vía AVIF sin metadatos CLLI
-
-// La misma curva que ToneMap() en Yuv.hlsl, para que todos los formatos HDR se vean igual.
-float ToneMap(float m, float peakWhite) {
-    constexpr float knee = 0.75f;
-    if (m <= knee)
-        return m;
-    const float w = (peakWhite - knee) / (1 - knee);
-    const float t = (m - knee) / (1 - knee);
-    return knee + (1 - knee) * t * (1 + t / (w * w)) / (1 + t);
-}
-
-uint8_t LinearToSrgb8(float v) {
-    static const auto table = [] {
-        std::array<uint8_t, 4096> t{};
-        for (size_t i = 0; i < t.size(); ++i) {
-            const float c = float(i) / float(t.size() - 1);
-            const float s = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f;
-            t[i] = uint8_t(std::lround(s * 255));
-        }
-        return t;
-    }();
-    return table[size_t(std::clamp(v, 0.0f, 1.0f) * float(table.size() - 1) + 0.5f)];
-}
 
 }  // namespace
 
@@ -128,7 +104,7 @@ struct JxlImageDecoder::Session {
                 const float* p = static_cast<const float*>(pixels) + i * channels;
                 float fr = p[0] * s.toSdrWhite, fg = p[s.gray ? 0 : 1] * s.toSdrWhite, fb = p[s.gray ? 0 : 2] * s.toSdrWhite;
                 if (const float m = std::max({fr, fg, fb}); m > 0) {
-                    const float k = ToneMap(m, s.peakWhite) / m;
+                    const float k = ToneMapHdr(m, s.peakWhite) / m;
                     fr *= k, fg *= k, fb *= k;
                 }
                 r = LinearToSrgb8(fr), g = LinearToSrgb8(fg), b = LinearToSrgb8(fb);
