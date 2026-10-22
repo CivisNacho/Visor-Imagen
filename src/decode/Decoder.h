@@ -47,6 +47,9 @@ struct DecodeTarget {
     uint32_t pitch;
     uint8_t* planes[3] = {};  // U, V, A
     uint32_t planePitch[3] = {};
+    // Si `data` vive en una sección de memoria (imágenes teseladas), su handle: el proceso aislado
+    // puede escribir en ella directamente, sin copia intermedia.
+    void* section = nullptr;
 };
 
 // Tamaño de un lado decodificado a escala 1/denominator (redondeo hacia arriba, como libjpeg).

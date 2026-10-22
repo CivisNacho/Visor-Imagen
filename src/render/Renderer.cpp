@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 
 namespace {
 constexpr UINT kSwapChainFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
@@ -184,6 +185,7 @@ bool Renderer::renderToFile(const Scene& scene, const std::wstring& path) {
 }
 
 void Renderer::draw(const Scene& scene) {
+    tilesPending_ = false;
     auto* dc = gpu_.dc();
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
     dc->Clear(scene.background);
@@ -197,6 +199,13 @@ void Renderer::draw(const Scene& scene) {
         const auto dest = D2D1::RectF(0.0f, 0.0f, float(scene.image->width()), float(scene.image->height()));
         dc->SetTransform(scene.transform);
         dc->DrawBitmap(scene.image->levelFor(scene.zoom, scene.frame), &dest, 1.0f, mode, nullptr, nullptr);
+        // Imagen teselada: sobre la vista general, los tiles del nivel que toca. Se suben pocos por
+        // fotograma para no dar tirones; los que faltan llegan en los siguientes.
+        if (scene.image->tiled()) {
+            int budget = scene.allTiles ? INT_MAX : kTileUploadsPerFrame;
+            tilesPending_ = !scene.image->drawTiles(dc, scene.transform, D2D1::SizeF(float(width_), float(height_)),
+                                                    scene.zoom, mode, budget);
+        }
     }
 
     if (!scene.message.empty()) {

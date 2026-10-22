@@ -44,8 +44,19 @@ HEIC: imagen principal con rotación/espejo, rejillas y alfa auxiliar; color por
 curva que AVIF y JPEG XL. Las secuencias HEIF animadas muestran solo la imagen principal.
 
 PSD: imagen compuesta de 1/8/16/32 bits en Bitmap, Gris, Indexado, RGB, CMYK, Multicanal, Duotono
-y Lab, sin comprimir o RLE; si no hay compuesta real se usa la miniatura. Los PSB de más de 16384 px
-se muestran reducidos hasta que llegue el teselado (fase 6).
+y Lab, sin comprimir o RLE; si no hay compuesta real se usa la miniatura.
+
+### Imágenes gigantes
+
+Las imágenes de más de 16384 px de lado o de más de 100 MP (hasta 1 gigapíxel) se teselan: se
+decodifican en RAM (una sección del archivo de paginación; el proceso aislado escribe en ella
+directamente) y se genera una pirámide de reducciones 2×2. La GPU recibe una vista general de
+≤ 2048 px y, según el zoom, los tiles de 512 px visibles del nivel adecuado, con 2 px de borde
+para que no haya costuras. Se suben 8 tiles por fotograma (los que faltan muestran la vista
+general mientras llegan) y se guardan hasta 160 en una caché LRU (~170 MB de VRAM). Mientras se
+decodifica la imagen completa se ve una vista previa reducida (JPEG por escalado DCT, PSD por muestreo).
+Las imágenes gigantes no se precargan como vecinas (se decodifican al llegar a ellas) y, al dejar
+de ser la actual, su memoria puede liberarse.
 
 Al abrir un archivo se lista su carpeta (orden natural, como el Explorador) y se vigilan los cambios.
 Las imágenes vecinas (±2) se precargan en VRAM: pasar a la siguiente cuesta un frame.
@@ -88,6 +99,10 @@ Para ejecutarlos, la carpeta `VC\Tools\MSVC\<versión>\bin\Hostx64\x64` debe est
 (runtime de ASan), p. ej. `build\fuzz\Release\fuzz_psd.exe -max_len=65536 corpus\psd`.
 
 ## Pruebas visuales
+
+Con `--zoom Z` (p. ej. `--zoom 1` para el 100 %) el volcado se hace con ese zoom, centrado y con
+todos los tiles visibles subidos. Con `--progressive` los tiles los sube el bucle normal de la
+aplicación (8 por fotograma) y el volcado se hace al terminar, indicando cuántos fotogramas hicieron falta.
 
 `Visor.exe --dump salida.png <archivo>` dibuja la imagen fuera de pantalla (sin ventana visible ni
 robar el foco), guarda el frame como PNG y sale. Sirve para pruebas de regresión visual.

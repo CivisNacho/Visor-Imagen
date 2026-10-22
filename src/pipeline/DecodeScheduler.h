@@ -3,6 +3,7 @@
 #include "decode/Decoder.h"
 #include "render/GpuDevice.h"
 #include "render/GpuImage.h"
+#include "render/TilePyramid.h"
 
 #include <condition_variable>
 #include <functional>
@@ -21,6 +22,9 @@ struct DecodeJob {
     // Preview: tamaño mínimo que debe cubrir (el viewport).
     uint32_t minWidth = 0;
     uint32_t minHeight = 0;
+    // Precarga de una vecina: si resulta ser gigante (teselada) se descarta sin reservar memoria;
+    // se decodificará cuando se llegue a ella.
+    bool prefetch = false;
 };
 
 struct DecodeOutput {
@@ -28,6 +32,7 @@ struct DecodeOutput {
     DecodeKind kind = DecodeKind::Full;
     ImageInfo info;                     // dimensiones originales
     std::vector<StagingFrame> frames;   // uno si es estática; en una Preview, más pequeño que info
+    std::shared_ptr<TilePyramid> tiled;  // en lugar de frames, si es demasiado grande para una textura
     std::wstring error;
     bool skipped = false;  // Preview innecesaria: el formato no escala o la imagen ya cabe en pantalla
     double ms = 0;

@@ -18,6 +18,8 @@ public:
     void zoomCentered(float factor) { zoomAt(factor, {vw_ / 2, vh_ / 2}); }
     void pan(float dx, float dy);
     void rotate(int quarterTurns);
+    // Zoom absoluto centrado, sin animación (pruebas con --dump --zoom).
+    void setZoomImmediately(float zoom);
 
     // Avanza la animación suave hacia el zoom/paneo de destino; devuelve true mientras siga en movimiento.
     bool animate(float dtSeconds);

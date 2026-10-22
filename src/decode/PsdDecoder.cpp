@@ -5,8 +5,11 @@
 #include <turbojpeg.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <execution>
 #include <memory>
+#include <numeric>
 
 namespace {
 
@@ -235,7 +238,7 @@ bool PsdDecoder::decode(const DecodeTarget& target, uint32_t denominator, const 
     const uint32_t outWidth = ScaledSize(width_, denominator);
     const uint32_t outHeight = ScaledSize(height_, denominator);
 
-    std::unique_ptr<ColorTransform> transform;
+    std::unique_ptr<ColorTransform> transform;  // compartida entre hilos (creada sin caché)
     if (mode_ == kRgb)
         transform = ColorTransform::Create(icc_, ColorInput::Rgba8);
     else if (mode_ == kCmyk)
@@ -243,89 +246,144 @@ bool PsdDecoder::decode(const DecodeTarget& target, uint32_t denominator, const 
     else if (mode_ == kLab)
         transform = ColorTransform::CreateLab();
 
-    // Muestra de un canal a 8 bits. 32 bits es luz lineal; el alfa, en cambio, es lineal por definición.
-    std::vector<const uint8_t*> rows(used_);
-    const auto sample = [&](uint32_t channel, uint32_t x, bool isAlpha = false) -> uint8_t {
-        const uint8_t* p = rows[channel];
-        switch (depth_) {
-        case 1: return ((p[x >> 3] >> (7 - (x & 7))) & 1) ? 0 : 255;  // Bitmap: 1 = negro
-        case 8: return p[x];
-        case 16: return uint8_t(((uint32_t(p[2 * x]) << 8 | p[2 * x + 1]) + 128) / 257);
-        default: {
-            const uint8_t* q = p + size_t(x) * 4;
-            const float value = std::bit_cast<float>(uint32_t(q[0]) << 24 | uint32_t(q[1]) << 16 | uint32_t(q[2]) << 8 | q[3]);
-            if (!isAlpha)
-                return LinearToSrgb8(value);
-            return value > 0 ? uint8_t(std::min(value, 1.0f) * 255 + 0.5f) : 0;
+    // Bloques de filas en paralelo: con RLE cada fila se localiza por su desplazamiento, así que
+    // son independientes. Cada hilo escribe filas enteras y distintas del destino.
+    constexpr uint32_t kBlockRows = 64;
+    std::vector<uint32_t> blocks((outHeight + kBlockRows - 1) / kBlockRows);
+    std::iota(blocks.begin(), blocks.end(), 0u);
+    std::atomic<bool> cancelled = false;
+    const auto work = [&](uint32_t block) {
+        if (cancelled || stop.stop_requested()) {
+            cancelled = true;
+            return;
         }
+        const uint32_t first = block * kBlockRows;
+        const uint32_t last = std::min(outHeight, first + kBlockRows);
+        RowBuffers buffers(used_, rowBytes_, outWidth);
+        for (uint32_t oy = first; oy < last; ++oy) {
+            convertRow(std::min(height_ - 1, oy * denominator), denominator, outWidth, transform.get(), buffers);
+            std::memcpy(target.data + size_t(oy) * target.pitch, buffers.out.data(), buffers.out.size());
         }
     };
+    // La vista previa (1 de cada N filas) va en un hilo: así no le quita CPU a la completa, que corre a la vez.
+    if (denominator == 1)
+        std::for_each(std::execution::par, blocks.begin(), blocks.end(), work);
+    else
+        std::for_each(blocks.begin(), blocks.end(), work);
+    return !cancelled;
+}
 
-    std::vector<std::vector<uint8_t>> lines(used_, std::vector<uint8_t>(rowBytes_));
-    std::vector<uint8_t> source(size_t(outWidth) * 4);  // RGBA, CMYK o Lab (3 bytes) por píxel
-    std::vector<uint8_t> alpha(outWidth, 255);
-    std::vector<uint8_t> out(size_t(outWidth) * 4);
-    const uint32_t base = BaseChannels(mode_);
-    for (uint32_t oy = 0; oy < outHeight; ++oy) {
-        if ((oy & 63) == 0 && stop.stop_requested())
-            return false;
-        const uint32_t y = std::min(height_ - 1, oy * denominator);
-        for (uint32_t c = 0; c < used_; ++c)
-            readRow(c, y, lines[c], rows[c]);
+PsdDecoder::RowBuffers::RowBuffers(uint32_t channels, size_t rowBytes, uint32_t outWidth)
+    : lines(channels, std::vector<uint8_t>(rowBytes)), channel(channels, std::vector<uint8_t>(outWidth)),
+      source(size_t(outWidth) * 4), out(size_t(outWidth) * 4) {}
 
-        for (uint32_t ox = 0; ox < outWidth; ++ox) {
-            const uint32_t x = std::min(width_ - 1, ox * denominator);
-            uint8_t* px = source.data() + size_t(ox) * 4;
-            alpha[ox] = alpha_ ? sample(base, x, true) : 255;
-            switch (mode_) {
-            case kRgb:
-                px[0] = sample(0, x), px[1] = sample(1, x), px[2] = sample(2, x), px[3] = alpha[ox];
-                break;
-            case kCmyk:
-                px[0] = sample(0, x), px[1] = sample(1, x), px[2] = sample(2, x), px[3] = sample(3, x);
-                break;
-            case kLab: {
-                uint8_t* lab = source.data() + size_t(ox) * 3;
-                lab[0] = sample(0, x), lab[1] = sample(1, x), lab[2] = sample(2, x);
-                break;
-            }
-            case kIndexed: {
-                const uint8_t i = sample(0, x);
-                const bool hasPalette = palette_.size() >= 768;
-                px[0] = hasPalette ? palette_[i] : i;
-                px[1] = hasPalette ? palette_[256 + i] : i;
-                px[2] = hasPalette ? palette_[512 + i] : i;
-                px[3] = 255;
-                break;
-            }
-            default:  // gris, duotono (su compuesta es gris), multicanal (primer canal), bitmap
-                px[0] = px[1] = px[2] = sample(0, x), px[3] = alpha[ox];
-                break;
-            }
-        }
-
-        if (mode_ == kCmyk || mode_ == kLab) {
-            if (transform) {
-                transform->apply(source.data(), outWidth * (mode_ == kLab ? 3 : 4), out.data(), outWidth * 4, outWidth, 1);
-            } else if (mode_ == kCmyk) {
-                NaiveCmykToBgra(source.data(), out.data(), outWidth, true);
-            } else {  // Lab sin lcms: solo luminancia
-                for (uint32_t ox = 0; ox < outWidth; ++ox)
-                    std::memset(out.data() + size_t(ox) * 4, source[size_t(ox) * 3], 3);
-            }
-            for (uint32_t ox = 0; ox < outWidth; ++ox)
-                out[size_t(ox) * 4 + 3] = alpha[ox];
-        } else if (transform) {
-            transform->apply(source.data(), outWidth * 4, out.data(), outWidth * 4, outWidth, 1);
+// Un canal de la fila → 8 bits por píxel de salida, con un bucle especializado por profundidad.
+// 32 bits es luz lineal; el alfa, en cambio, es lineal por definición.
+void PsdDecoder::extract(const uint8_t* row, uint8_t* out, uint32_t outWidth, uint32_t step, bool isAlpha) const {
+    const auto source = [&](uint32_t ox) { return std::min(width_ - 1, ox * step); };
+    switch (depth_) {
+    case 8:
+        if (step == 1) {
+            std::memcpy(out, row, outWidth);
         } else {
-            for (uint32_t ox = 0; ox < outWidth; ++ox) {
-                const uint8_t* s = source.data() + size_t(ox) * 4;
-                uint8_t* d = out.data() + size_t(ox) * 4;
-                d[0] = s[2], d[1] = s[1], d[2] = s[0], d[3] = s[3];
-            }
+            for (uint32_t ox = 0; ox < outWidth; ++ox)
+                out[ox] = row[source(ox)];
         }
-        PremultiplyBgra(out.data(), outWidth);
-        std::memcpy(target.data + size_t(oy) * target.pitch, out.data(), out.size());
+        break;
+    case 16:
+        for (uint32_t ox = 0; ox < outWidth; ++ox) {
+            const uint8_t* p = row + size_t(source(ox)) * 2;
+            out[ox] = uint8_t(((uint32_t(p[0]) << 8 | p[1]) + 128) / 257);
+        }
+        break;
+    case 1:  // Bitmap: 1 = negro
+        for (uint32_t ox = 0; ox < outWidth; ++ox) {
+            const uint32_t x = source(ox);
+            out[ox] = ((row[x >> 3] >> (7 - (x & 7))) & 1) ? 0 : 255;
+        }
+        break;
+    default:
+        for (uint32_t ox = 0; ox < outWidth; ++ox) {
+            const uint8_t* q = row + size_t(source(ox)) * 4;
+            const float value = std::bit_cast<float>(uint32_t(q[0]) << 24 | uint32_t(q[1]) << 16 | uint32_t(q[2]) << 8 | q[3]);
+            out[ox] = isAlpha ? (value > 0 ? uint8_t(std::min(value, 1.0f) * 255 + 0.5f) : 0) : LinearToSrgb8(value);
+        }
+        break;
     }
-    return true;
+}
+
+// Fila y de la imagen → buffers.out en BGRA premultiplicado.
+void PsdDecoder::convertRow(uint32_t y, uint32_t step, uint32_t outWidth, const ColorTransform* transform,
+                            RowBuffers& b) const {
+    const uint32_t base = BaseChannels(mode_);
+    for (uint32_t c = 0; c < used_; ++c) {
+        const uint8_t* row = nullptr;
+        readRow(c, y, b.lines[c], row);
+        extract(row, b.channel[c].data(), outWidth, step, alpha_ && c == base);
+    }
+    const auto& ch = b.channel;
+    const uint8_t* alpha = alpha_ ? ch[base].data() : nullptr;
+    uint8_t* src = b.source.data();
+    uint8_t* out = b.out.data();
+
+    switch (mode_) {
+    case kRgb:
+        for (uint32_t x = 0; x < outWidth; ++x) {
+            uint8_t* px = src + size_t(x) * 4;
+            px[0] = ch[0][x], px[1] = ch[1][x], px[2] = ch[2][x], px[3] = alpha ? alpha[x] : 255;
+        }
+        break;
+    case kCmyk:
+        for (uint32_t x = 0; x < outWidth; ++x) {
+            uint8_t* px = src + size_t(x) * 4;
+            px[0] = ch[0][x], px[1] = ch[1][x], px[2] = ch[2][x], px[3] = ch[3][x];
+        }
+        break;
+    case kLab:
+        for (uint32_t x = 0; x < outWidth; ++x) {
+            uint8_t* lab = src + size_t(x) * 3;
+            lab[0] = ch[0][x], lab[1] = ch[1][x], lab[2] = ch[2][x];
+        }
+        break;
+    case kIndexed: {
+        const bool hasPalette = palette_.size() >= 768;
+        for (uint32_t x = 0; x < outWidth; ++x) {
+            const uint8_t i = ch[0][x];
+            uint8_t* px = src + size_t(x) * 4;
+            px[0] = hasPalette ? palette_[i] : i;
+            px[1] = hasPalette ? palette_[256 + i] : i;
+            px[2] = hasPalette ? palette_[512 + i] : i;
+            px[3] = 255;
+        }
+        break;
+    }
+    default:  // gris, duotono (su compuesta es gris), multicanal (primer canal), bitmap
+        for (uint32_t x = 0; x < outWidth; ++x) {
+            uint8_t* px = src + size_t(x) * 4;
+            px[0] = px[1] = px[2] = ch[0][x], px[3] = alpha ? alpha[x] : 255;
+        }
+        break;
+    }
+
+    if (mode_ == kCmyk || mode_ == kLab) {
+        if (transform) {
+            transform->apply(src, outWidth * (mode_ == kLab ? 3 : 4), out, outWidth * 4, outWidth, 1);
+        } else if (mode_ == kCmyk) {
+            NaiveCmykToBgra(src, out, outWidth, true);
+        } else {  // Lab sin lcms: solo luminancia
+            for (uint32_t x = 0; x < outWidth; ++x)
+                std::memset(out + size_t(x) * 4, src[size_t(x) * 3], 3);
+        }
+        for (uint32_t x = 0; x < outWidth; ++x)
+            out[size_t(x) * 4 + 3] = alpha ? alpha[x] : 255;
+    } else if (transform) {
+        transform->apply(src, outWidth * 4, out, outWidth * 4, outWidth, 1);
+    } else {
+        for (uint32_t x = 0; x < outWidth; ++x) {
+            const uint8_t* s = src + size_t(x) * 4;
+            uint8_t* d = out + size_t(x) * 4;
+            d[0] = s[2], d[1] = s[1], d[2] = s[0], d[3] = s[3];
+        }
+    }
+    PremultiplyBgra(out, outWidth);
 }

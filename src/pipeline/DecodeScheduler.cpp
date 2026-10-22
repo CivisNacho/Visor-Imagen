@@ -16,6 +16,11 @@ using Clock = std::chrono::steady_clock;
 // Límite de memoria de una animación: el resto de fotogramas se descarta y se repiten los primeros.
 constexpr uint64_t kMaxAnimationBytes = 256ull << 20;
 
+// Desde aquí (o con un lado mayor que el límite de textura) la imagen se tesela: una textura de
+// 100 MP ya son 400 MB de VRAM más sus mips, y no cabe en el presupuesto de una GPU integrada.
+constexpr uint64_t kTiledFromPixels = 100'000'000;
+constexpr uint64_t kMaxTiledPixels = 1ull << 30;  // 4 GB en RAM
+
 // Texturas staging de un fotograma (BGRA8 o planos YUV), mapeadas mientras vive el objeto.
 class FrameWriter {
 public:
@@ -132,12 +137,33 @@ DecodeOutput Run(const GpuDevice& gpu, const DecodeJob& job, const std::stop_tok
             }
             const uint32_t width = ScaledSize(out.info.width, denominator);
             const uint32_t height = ScaledSize(out.info.height, denominator);
+            const bool huge = width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+                              uint64_t(width) * height > kTiledFromPixels;
             std::optional<YuvLayout> yuv;
-            if (YuvLayout layout; !out.skipped && decoder->yuvLayout(denominator, layout))
+            if (YuvLayout layout; !out.skipped && !huge && decoder->yuvLayout(denominator, layout))
                 yuv = layout;
             if (out.skipped) {
-            } else if (width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
-                out.error = L"Imagen mayor de 16384 px: requiere teselado (fase 6).";
+            } else if (huge && (job.kind == DecodeKind::Preview || out.info.animated)) {
+                out.error = L"Imagen demasiado grande para esta vista.";
+            } else if (huge && job.prefetch) {
+                out.skipped = true;  // ~1 GB por imagen: no se precarga
+            } else if (huge && uint64_t(width) * height > kMaxTiledPixels) {
+                out.error = L"Imagen de más de 1 gigapíxel: no se puede abrir.";
+            } else if (huge) {
+                // Teselada: se decodifica en RAM y la GPU recibe solo la vista general y los tiles visibles.
+                auto pyramid = TilePyramid::Allocate(width, height);
+                if (!pyramid) {
+                    out.error = L"No hay memoria suficiente para esta imagen.";
+                } else {
+                    DecodeTarget target{pyramid->base(), uint32_t(pyramid->pitch())};
+                    target.section = pyramid->section();
+                    if (SafeDecode(*decoder, target, 1, stop) && !stop.stop_requested()) {
+                        pyramid->buildLevels();
+                        out.tiled = std::move(pyramid);
+                    } else {
+                        out.error = L"No se pudo decodificar la imagen.";
+                    }
+                }
             } else if (out.info.animated) {
                 DecodeFrames(gpu, *decoder, yuv, out, stop);
             } else {
@@ -151,8 +177,10 @@ DecodeOutput Run(const GpuDevice& gpu, const DecodeJob& job, const std::stop_tok
     } catch (...) {
         out.error = L"Error interno al cargar la imagen.";
     }
-    if (!out.error.empty())
+    if (!out.error.empty()) {
         out.frames.clear();
+        out.tiled.reset();
+    }
     out.ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     return out;
 }

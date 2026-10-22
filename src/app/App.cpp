@@ -80,6 +80,10 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
         else if (args[i] == L"--dump" && i + 1 < args.size()) {
             bench_ = true;
             dumpPath_ = args[++i];
+        } else if (args[i] == L"--zoom" && i + 1 < args.size()) {
+            dumpZoom_ = std::wcstof(args[++i].c_str(), nullptr);  // --dump con un zoom centrado concreto
+        } else if (args[i] == L"--progressive") {
+            dumpProgressive_ = true;  // --dump tras subir los tiles por el bucle normal (8 por fotograma)
         } else
             file = args[i];
     }
@@ -102,9 +106,9 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
     MSG msg;
     auto lastTick = Clock::now();
     for (;;) {
-        // Mientras el zoom/paneo se anima se procesan mensajes sin bloquear y se dibuja cada fotograma
-        // (Present espera a la tasa de refresco); en reposo se duerme en GetMessage.
-        const bool animating = view_.animating();
+        // Mientras el zoom/paneo se anima o faltan tiles por subir se procesan mensajes sin bloquear y se
+        // dibuja cada fotograma (Present espera a la tasa de refresco); en reposo se duerme en GetMessage.
+        const bool animating = view_.animating() || (renderer_ && renderer_->tilesPending());
         if (animating ? !PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE) : !GetMessageW(&msg, nullptr, 0, 0)) {
             if (!animating)
                 break;
@@ -157,6 +161,7 @@ void App::openFile(const std::wstring& path) {
     openStart_ = Clock::now();
     errors_.clear();
     noPreview_.clear();
+    tooBigToPrefetch_.clear();
     folder_.open(path, window_.hwnd(), WM_APP_FOLDER_CHANGED);
     if (folder_.empty())
         return;
@@ -272,9 +277,12 @@ void App::scheduleJobs() {
             if (folder_.empty() || i < 0 || i >= ptrdiff_t(folder_.size()))
                 continue;
             const std::wstring& path = folder_.at(size_t(i));
-            keep.push_back(path);
-            if (!cache_->full(path) && !errors_.contains(path))
-                jobs.push_back({path, DecodeKind::Full, priority++});
+            // Una imagen teselada (~1 GB de RAM) solo se protege mientras es la actual.
+            const auto cached = cache_->full(path);
+            if (!cached || !cached->tiled())
+                keep.push_back(path);
+            if (!cached && !errors_.contains(path) && !tooBigToPrefetch_.contains(path))
+                jobs.push_back({path, DecodeKind::Full, priority++, 0, 0, true});
         }
     }
     cache_->setProtected(std::move(keep));
@@ -288,6 +296,10 @@ void App::onDecoded() {
             noPreview_.insert(out.path);
             continue;
         }
+        if (out.skipped) {  // precarga descartada por ser gigante: se decodifica al llegar a ella
+            tooBigToPrefetch_.insert(out.path);
+            continue;
+        }
         if (!out.error.empty()) {
             errors_[out.path] = std::move(out.error);
             continue;
@@ -295,7 +307,8 @@ void App::onDecoded() {
         try {
             const auto uploadStart = Clock::now();
             cache_->put(out.path, out.kind == DecodeKind::Preview,
-                        std::make_shared<GpuImage>(*gpu_, out.frames, out.info));
+                        out.tiled ? std::make_shared<GpuImage>(*gpu_, std::move(out.tiled), out.info)
+                                  : std::make_shared<GpuImage>(*gpu_, out.frames, out.info));
             if (bench_ && out.path == currentPath_ && benchPhase_ == 0)
                 benchDetail_ += std::format("{}: decode={:.1f} upload={:.1f} at={:.1f}; ",
                                             out.kind == DecodeKind::Preview ? "preview" : "full", out.ms,
@@ -312,6 +325,7 @@ void App::onFolderChanged() {
     folder_.rescan();
     errors_.clear();
     noPreview_.clear();
+    tooBigToPrefetch_.clear();
     if (folder_.empty()) {
         currentPath_.clear();
         displayed_.reset();
@@ -334,8 +348,17 @@ void App::render() {
         ok = renderer_->render(makeScene());
     } catch (...) {
     }
-    if (!ok)
+    if (!ok) {
         onDeviceLost();
+        return;
+    }
+    if (bench_ && benchPhase_ == 5) {
+        ++progressiveFrames_;
+        if (!renderer_->tilesPending()) {
+            benchPhase_ = 6;
+            benchStep();
+        }
+    }
 }
 
 Scene App::makeScene() const {
@@ -397,7 +420,8 @@ void App::updateTitle() {
 // el paso a la siguiente imagen ya precargada. Escribe una línea y sale.
 void App::benchStep() {
     // Fases: 0 carga de la actual, 1 espera al prefetch, 3 espera de asentamiento, 4 navegar, 2 fin.
-    if (!bench_ || benchPhase_ == 2 || benchPhase_ == 3)
+    // Fases extra de --progressive: 5 subiendo tiles por el bucle principal, 6 completado.
+    if (!bench_ || benchPhase_ == 2 || benchPhase_ == 3 || benchPhase_ == 5)
         return;
     const auto finish = [&](double nextMs) {
         benchPhase_ = 2;
@@ -411,6 +435,13 @@ void App::benchStep() {
         PostQuitMessage(exitCode_);
     };
 
+    if (benchPhase_ == 6) {
+        // Todos los tiles llegaron por la vía normal: el volcado no sube ninguno más.
+        benchDetail_ += std::format("progressive_frames={} progressive_ms={:.1f}; ", progressiveFrames_,
+                                    MsSince(progressiveStart_));
+        benchDetail_ += renderer_->renderToFile(makeScene(), dumpPath_) ? "dump=ok" : "dump=error";
+        return finish(-1);
+    }
     if (benchPhase_ == 0) {
         if (displayed_ && displayedPath_ == currentPath_) {
             benchDetail_ += std::format("frame: wait={:.1f} draw={:.1f} present={:.1f}; ", renderer_->lastWaitMs,
@@ -427,7 +458,20 @@ void App::benchStep() {
                                             std::string(format.begin(), format.end()), displayed_->frameCount(),
                                             info.orientation, info.width, info.height);
                 if (!dumpPath_.empty()) {
-                    benchDetail_ += renderer_->renderToFile(makeScene(), dumpPath_) ? "dump=ok" : "dump=error";
+                    if (dumpZoom_ > 0)
+                        view_.setZoomImmediately(dumpZoom_);
+                    if (dumpProgressive_) {
+                        // El bucle principal sigue dibujando mientras queden tiles; render() avisa al acabar.
+                        benchPhase_ = 5;
+                        progressiveStart_ = Clock::now();
+                        render();
+                        return;
+                    }
+                    Scene scene = makeScene();
+                    scene.allTiles = true;
+                    const auto dumpStart = Clock::now();
+                    benchDetail_ += renderer_->renderToFile(scene, dumpPath_) ? "dump=ok" : "dump=error";
+                    benchDetail_ += std::format(" (render={:.1f} ms)", MsSince(dumpStart));
                     return finish(-1);
                 }
             }
@@ -445,12 +489,12 @@ void App::benchStep() {
     }
     if (benchPhase_ == 1) {
         const size_t next = folder_.index() + 1;
-        if (next >= folder_.size() || errors_.contains(folder_.at(next)))
+        if (next >= folder_.size() || errors_.contains(folder_.at(next)) || tooBigToPrefetch_.contains(folder_.at(next)))
             return finish(-1);
         // Se espera a que termine todo el prefetch (±2) y a que la GPU se asiente,
         // que es la situación normal cuando el usuario pasa a la siguiente imagen.
         for (size_t i = folder_.index() > 2 ? folder_.index() - 2 : 0; i <= next + 1 && i < folder_.size(); ++i) {
-            if (!cache_->full(folder_.at(i)) && !errors_.contains(folder_.at(i)))
+            if (!cache_->full(folder_.at(i)) && !errors_.contains(folder_.at(i)) && !tooBigToPrefetch_.contains(folder_.at(i)))
                 return;
         }
         benchPhase_ = 3;

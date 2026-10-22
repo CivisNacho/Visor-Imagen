@@ -57,6 +57,7 @@ private:
     std::wstring viewPath_;                                // imagen para la que se ajustó view_
     std::unordered_map<std::wstring, std::wstring> errors_;  // ruta → error, para no reintentar
     std::unordered_set<std::wstring> noPreview_;              // vista previa innecesaria o fallida
+    std::unordered_set<std::wstring> tooBigToPrefetch_;       // gigantes: sin precarga
     std::wstring message_;
     int direction_ = 1;
 
@@ -66,6 +67,10 @@ private:
 
     bool bench_ = false;
     std::wstring dumpPath_;
+    float dumpZoom_ = 0;
+    bool dumpProgressive_ = false;
+    int progressiveFrames_ = 0;
+    std::chrono::steady_clock::time_point progressiveStart_;
     int benchPhase_ = 0;
     double benchPreviewMs_ = -1;
     double benchFullMs_ = -1;

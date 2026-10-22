@@ -16,6 +16,7 @@ struct Scene {
     float zoom = 1.0f;
     D2D1_COLOR_F background{};
     std::wstring_view message;
+    bool allTiles = false;  // subir todos los tiles visibles en este fotograma (volcados de prueba)
 };
 
 // Swap chain flip-model presentado mediante DirectComposition.
@@ -33,6 +34,8 @@ public:
     void warmUp(D2D1_COLOR_F background);
     // Dibuja la escena fuera de pantalla y la guarda como PNG (modo --bench --dump, para pruebas).
     bool renderToFile(const Scene& scene, const std::wstring& path);
+    // El último fotograma dejó tiles sin subir: hay que dibujar otro.
+    bool tilesPending() const { return tilesPending_; }
 
     // Tiempos del último frame (modo --bench).
     double lastWaitMs = 0;
@@ -40,6 +43,8 @@ public:
     double lastPresentMs = 0;
 
 private:
+    static constexpr int kTileUploadsPerFrame = 8;  // ~8 MB por fotograma
+
     void createTarget();
     void draw(const Scene& scene);  // entre BeginDraw y EndDraw
 
@@ -53,4 +58,5 @@ private:
     wil::com_ptr<ID2D1Bitmap1> target_;
     wil::com_ptr<ID2D1SolidColorBrush> textBrush_;
     wil::com_ptr<IDWriteTextFormat> textFormat_;
+    bool tilesPending_ = false;
 };

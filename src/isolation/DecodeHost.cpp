@@ -267,19 +267,26 @@ bool IsolatedDecoder::decode(const DecodeTarget& target, uint32_t denominator, c
         return false;
     const uint32_t width = ScaledSize(width_, denominator);
     const uint32_t height = ScaledSize(height_, denominator);
+    // El destino ya es una sección compacta (imagen teselada): el hijo escribe en ella directamente.
+    const bool direct = target.section && target.pitch == width * 4;
     const uint64_t bytes = uint64_t(width) * height * 4;
-    wil::unique_handle section(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, DWORD(bytes >> 32),
-                                                  DWORD(bytes), nullptr));
-    if (!section)
-        return false;
+    wil::unique_handle section;
+    if (!direct) {
+        section.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, DWORD(bytes >> 32),
+                                         DWORD(bytes), nullptr));
+        if (!section)
+            return false;
+    }
     HostRequest request;
     request.op = HostOp::Decode;
-    request.handle = host_->share(section.get(), FILE_MAP_READ | FILE_MAP_WRITE);
+    request.handle = host_->share(direct ? static_cast<HANDLE>(target.section) : section.get(), FILE_MAP_READ | FILE_MAP_WRITE);
     request.denominator = denominator;
     request.pitch = width * 4;
     HostReply reply;
     if (!request.handle || !host_->call(request, reply, kDecodeTimeoutMs, &stop) || !reply.ok)
         return false;
+    if (direct)
+        return true;
 
     const auto* view = static_cast<const uint8_t*>(MapViewOfFile(section.get(), FILE_MAP_READ, 0, 0, 0));
     if (!view)

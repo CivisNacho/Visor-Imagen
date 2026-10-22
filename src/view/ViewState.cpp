@@ -85,6 +85,14 @@ void ViewState::zoomAt(float factor, D2D1_POINT_2F p) {
     clampPan();
 }
 
+void ViewState::setZoomImmediately(float zoom) {
+    zoom_ = std::clamp(zoom, kMinZoom, kMaxZoom);
+    pan_ = {};
+    fitMode_ = false;
+    clampPan();
+    snap();
+}
+
 void ViewState::pan(float dx, float dy) {
     // Arrastrar sigue al cursor sin retardo: mueve destino y vista a la vez.
     pan_.x += dx;

@@ -75,6 +75,7 @@ add_executable(Visor WIN32
   src/render/GpuDevice.cpp
   src/render/GpuImage.cpp
   src/render/Renderer.cpp
+  src/render/TilePyramid.cpp
   src/view/ViewState.cpp
   src/pipeline/MappedFile.cpp
   src/pipeline/DecodeScheduler.cpp

@@ -9,6 +9,9 @@
 
 namespace {
 
+// Sin la caché de un píxel de lcms, una misma transformación puede usarse desde varios hilos a la vez.
+constexpr cmsUInt32Number kThreadSafe = cmsFLAGS_NOCACHE;
+
 struct ProfileCloser {
     void operator()(void* p) const { cmsCloseProfile(p); }
 };
@@ -46,7 +49,7 @@ std::unique_ptr<ColorTransform> ColorTransform::Create(std::span<const uint8_t> 
     const Profile srgb(cmsCreate_sRGBProfile());
     const cmsUInt32Number flags = cmyk ? 0 : cmsFLAGS_COPY_ALPHA;
     cmsHTRANSFORM transform =
-        cmsCreateTransform(source.get(), format, srgb.get(), TYPE_BGRA_8, INTENT_PERCEPTUAL, flags);
+        cmsCreateTransform(source.get(), format, srgb.get(), TYPE_BGRA_8, INTENT_PERCEPTUAL, flags | kThreadSafe);
     if (!transform)
         return nullptr;
     return std::unique_ptr<ColorTransform>(new ColorTransform(transform));
@@ -69,7 +72,7 @@ std::unique_ptr<ColorTransform> ColorTransform::CreateFromPrimaries(Primaries pr
     if (!source || !srgb)
         return nullptr;
     cmsHTRANSFORM transform = cmsCreateTransform(source.get(), TYPE_RGBA_8, srgb.get(), TYPE_BGRA_8,
-                                                 INTENT_PERCEPTUAL, cmsFLAGS_COPY_ALPHA);
+                                                 INTENT_PERCEPTUAL, cmsFLAGS_COPY_ALPHA | kThreadSafe);
     return transform ? std::unique_ptr<ColorTransform>(new ColorTransform(transform)) : nullptr;
 }
 
@@ -78,7 +81,7 @@ std::unique_ptr<ColorTransform> ColorTransform::CreateLab() {
     const Profile srgb(cmsCreate_sRGBProfile());
     if (!lab || !srgb)
         return nullptr;
-    cmsHTRANSFORM transform = cmsCreateTransform(lab.get(), TYPE_Lab_8, srgb.get(), TYPE_BGRA_8, INTENT_PERCEPTUAL, 0);
+    cmsHTRANSFORM transform = cmsCreateTransform(lab.get(), TYPE_Lab_8, srgb.get(), TYPE_BGRA_8, INTENT_PERCEPTUAL, kThreadSafe);
     return transform ? std::unique_ptr<ColorTransform>(new ColorTransform(transform)) : nullptr;
 }
 
