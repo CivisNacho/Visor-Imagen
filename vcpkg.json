@@ -1,0 +1,11 @@
+{
+  "name": "visor",
+  "version-string": "0.1.0",
+  "description": "Visor de imágenes rápido para Windows (Direct2D/D3D11)",
+  "dependencies": [
+    "libjpeg-turbo",
+    "libspng",
+    "wil"
+  ],
+  "builtin-baseline": "67972e92edd181d433927b42d8ab4bfa52ac164a"
+}

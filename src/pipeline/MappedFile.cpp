@@ -1,0 +1,27 @@
+#include "pipeline/MappedFile.h"
+
+MappedFile::~MappedFile() {
+    if (view_)
+        UnmapViewOfFile(view_);
+}
+
+bool MappedFile::open(const std::wstring& path) {
+    file_.reset(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (!file_)
+        return false;
+
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file_.get(), &size) || size.QuadPart <= 0)
+        return false;
+
+    mapping_.reset(CreateFileMappingW(file_.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+    if (!mapping_)
+        return false;
+
+    view_ = static_cast<const uint8_t*>(MapViewOfFile(mapping_.get(), FILE_MAP_READ, 0, 0, 0));
+    if (!view_)
+        return false;
+    size_ = size_t(size.QuadPart);
+    return true;
+}

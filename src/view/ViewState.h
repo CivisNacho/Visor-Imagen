@@ -1,0 +1,37 @@
+#pragma once
+
+#include <d2d1.h>
+
+#include <cstdint>
+
+// Zoom, paneo y rotación de la vista. La rotación nunca modifica la imagen ni el archivo.
+class ViewState {
+public:
+    void setImage(uint32_t width, uint32_t height);
+    void setViewport(float width, float height);
+
+    void fit();
+    void actualSize();
+    void toggleFitActual();
+    void zoomAt(float factor, D2D1_POINT_2F screenPoint);
+    void zoomCentered(float factor) { zoomAt(factor, {vw_ / 2, vh_ / 2}); }
+    void pan(float dx, float dy);
+    void rotate(int quarterTurns);
+
+    float zoom() const { return zoom_; }
+    // Imagen (píxeles de origen) → pantalla (píxeles físicos).
+    D2D1_MATRIX_3X2_F transform() const;
+
+private:
+    float rotatedWidth() const { return quarter_ & 1 ? ih_ : iw_; }
+    float rotatedHeight() const { return quarter_ & 1 ? iw_ : ih_; }
+    float fitZoom() const;
+    void clampPan();
+
+    float iw_ = 0, ih_ = 0;
+    float vw_ = 0, vh_ = 0;
+    float zoom_ = 1.0f;
+    D2D1_POINT_2F pan_{};  // desplazamiento del centro de la imagen respecto al centro de la vista
+    int quarter_ = 0;      // giros de 90° en sentido horario
+    bool fitMode_ = true;
+};

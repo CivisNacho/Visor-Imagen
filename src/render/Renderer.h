@@ -1,0 +1,48 @@
+#pragma once
+
+#include "render/GpuDevice.h"
+
+#include <wil/resource.h>
+
+#include <string_view>
+
+class GpuImage;
+
+struct Scene {
+    const GpuImage* image = nullptr;
+    D2D1_MATRIX_3X2_F transform = D2D1::Matrix3x2F::Identity();
+    float zoom = 1.0f;
+    D2D1_COLOR_F background{};
+    std::wstring_view message;
+};
+
+// Swap chain flip-model presentado mediante DirectComposition.
+class Renderer {
+public:
+    Renderer(GpuDevice& gpu, HWND hwnd, UINT width, UINT height);
+    ~Renderer();
+
+    void resize(UINT width, UINT height);
+    void setDpi(UINT dpi);
+    // Devuelve false si hay que recrear el dispositivo.
+    bool render(const Scene& scene);
+
+    // Tiempos del último frame (modo --bench).
+    double lastWaitMs = 0;
+    double lastDrawMs = 0;
+    double lastPresentMs = 0;
+
+private:
+    void createTarget();
+
+    GpuDevice& gpu_;
+    UINT width_;
+    UINT height_;
+    wil::com_ptr<IDXGISwapChain1> swapChain_;
+    wil::unique_handle frameLatency_;
+    wil::com_ptr<IDCompositionTarget> compositionTarget_;
+    wil::com_ptr<IDCompositionVisual> visual_;
+    wil::com_ptr<ID2D1Bitmap1> target_;
+    wil::com_ptr<ID2D1SolidColorBrush> textBrush_;
+    wil::com_ptr<IDWriteTextFormat> textFormat_;
+};

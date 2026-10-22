@@ -1,0 +1,114 @@
+#include "view/ViewState.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace {
+constexpr float kMinZoom = 0.01f;
+constexpr float kMaxZoom = 64.0f;
+}  // namespace
+
+void ViewState::setImage(uint32_t width, uint32_t height) {
+    iw_ = float(width);
+    ih_ = float(height);
+    quarter_ = 0;
+    fit();
+}
+
+void ViewState::setViewport(float width, float height) {
+    vw_ = width;
+    vh_ = height;
+    if (fitMode_)
+        fit();
+    else
+        clampPan();
+}
+
+float ViewState::fitZoom() const {
+    if (iw_ <= 0 || ih_ <= 0 || vw_ <= 0 || vh_ <= 0)
+        return 1.0f;
+    // Las imágenes pequeñas no se amplían al ajustar.
+    return std::min(1.0f, std::min(vw_ / rotatedWidth(), vh_ / rotatedHeight()));
+}
+
+void ViewState::fit() {
+    zoom_ = fitZoom();
+    pan_ = {};
+    fitMode_ = true;
+}
+
+void ViewState::actualSize() {
+    zoom_ = 1.0f;
+    pan_ = {};
+    fitMode_ = false;
+    clampPan();
+}
+
+void ViewState::toggleFitActual() {
+    if (fitMode_ && zoom_ != 1.0f)
+        actualSize();
+    else
+        fit();
+}
+
+void ViewState::zoomAt(float factor, D2D1_POINT_2F p) {
+    const float newZoom = std::clamp(zoom_ * factor, std::min(kMinZoom, fitZoom()), kMaxZoom);
+    // Mantiene fijo el punto de la imagen que está bajo el cursor.
+    const float k = newZoom / zoom_;
+    const float cx = vw_ / 2 + pan_.x;
+    const float cy = vh_ / 2 + pan_.y;
+    pan_.x = p.x - vw_ / 2 - (p.x - cx) * k;
+    pan_.y = p.y - vh_ / 2 - (p.y - cy) * k;
+    zoom_ = newZoom;
+    fitMode_ = false;
+    clampPan();
+}
+
+void ViewState::pan(float dx, float dy) {
+    pan_.x += dx;
+    pan_.y += dy;
+    clampPan();
+}
+
+void ViewState::rotate(int quarterTurns) {
+    const int turns = ((quarterTurns % 4) + 4) % 4;
+    quarter_ = (quarter_ + turns) & 3;
+    if (fitMode_) {
+        fit();
+        return;
+    }
+    // El paneo gira con la imagen alrededor del centro de la vista.
+    for (int i = 0; i < turns; ++i)
+        pan_ = {-pan_.y, pan_.x};
+    clampPan();
+}
+
+void ViewState::clampPan() {
+    const float mx = std::max(0.0f, (rotatedWidth() * zoom_ - vw_) / 2);
+    const float my = std::max(0.0f, (rotatedHeight() * zoom_ - vh_) / 2);
+    pan_.x = std::clamp(pan_.x, -mx, mx);
+    pan_.y = std::clamp(pan_.y, -my, my);
+}
+
+D2D1_MATRIX_3X2_F ViewState::transform() const {
+    using M = D2D1::Matrix3x2F;
+    // Rotación exacta (sin el error de sin/cos) para que D2D siga en el camino alineado a ejes.
+    static const float cosTable[4] = {1, 0, -1, 0};
+    static const float sinTable[4] = {0, 1, 0, -1};
+    const M rotation(cosTable[quarter_], sinTable[quarter_], -sinTable[quarter_], cosTable[quarter_], 0, 0);
+
+    M m = M::Translation(-iw_ / 2, -ih_ / 2) * rotation * M::Scale(zoom_, zoom_) *
+          M::Translation(vw_ / 2 + pan_.x, vh_ / 2 + pan_.y);
+
+    // Alinea la esquina superior izquierda a píxel entero: nitidez perfecta al 100 %.
+    const D2D1_POINT_2F corners[] = {{0, 0}, {iw_, 0}, {0, ih_}, {iw_, ih_}};
+    float minX = INFINITY, minY = INFINITY;
+    for (const auto& c : corners) {
+        const auto p = m.TransformPoint(c);
+        minX = std::min(minX, p.x);
+        minY = std::min(minY, p.y);
+    }
+    m._31 += std::round(minX) - minX;
+    m._32 += std::round(minY) - minY;
+    return m;
+}
