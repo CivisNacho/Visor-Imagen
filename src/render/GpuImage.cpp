@@ -1,5 +1,7 @@
 #include "render/GpuImage.h"
 
+#include "render/YuvConverter.h"
+
 #include <wil/resource.h>
 #include <wil/result.h>
 
@@ -7,22 +9,38 @@
 
 namespace {
 
-wil::com_ptr<ID2D1Bitmap1> Upload(GpuDevice& gpu, const StagingImage& staging) {
+// Textura DEFAULT (solo lectura en shaders) con la copia DMA de una staging. Llamar con el lock.
+wil::com_ptr<ID3D11Texture2D> CopyToVram(GpuDevice& gpu, const StagingImage& staging) {
     D3D11_TEXTURE2D_DESC desc{};
-    desc.Width = staging.width;
-    desc.Height = staging.height;
-    desc.MipLevels = 1;
-    desc.ArraySize = 1;
-    desc.Format = kImageFormat;
-    desc.SampleDesc.Count = 1;
+    staging.texture->GetDesc(&desc);
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
+    desc.CPUAccessFlags = 0;
     wil::com_ptr<ID3D11Texture2D> texture;
     THROW_IF_FAILED(gpu.d3d()->CreateTexture2D(&desc, nullptr, texture.put()));
+    gpu.context()->CopySubresourceRegion(texture.get(), 0, 0, 0, 0, staging.texture.get(), 0, nullptr);
+    return texture;
+}
+
+wil::com_ptr<ID2D1Bitmap1> Upload(GpuDevice& gpu, const StagingFrame& frame) {
+    wil::com_ptr<ID3D11Texture2D> texture;
     {
         auto guard = gpu.lock();
-        gpu.context()->CopySubresourceRegion(texture.get(), 0, 0, 0, 0, staging.texture.get(), 0, nullptr);
+        if (!frame.yuv) {
+            texture = CopyToVram(gpu, frame.planes[0]);
+        } else {
+            // Planos YUV → VRAM y conversión a BGRA en un pase de GPU.
+            wil::com_ptr<ID3D11ShaderResourceView> views[4];
+            ID3D11ShaderResourceView* planes[4] = {};
+            for (size_t i = 0; i < frame.planes.size() && i < 4; ++i) {
+                if (!frame.planes[i].texture)
+                    continue;
+                const auto plane = CopyToVram(gpu, frame.planes[i]);
+                THROW_IF_FAILED(gpu.d3d()->CreateShaderResourceView(plane.get(), nullptr, views[i].put()));
+                planes[i] = views[i].get();
+            }
+            texture = gpu.yuvConverter().convert(gpu.context(), planes, *frame.yuv, frame.width, frame.height);
+        }
     }
     const auto props = D2D1::BitmapProperties1(
         D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(kImageFormat, D2D1_ALPHA_MODE_PREMULTIPLIED));
@@ -34,10 +52,10 @@ wil::com_ptr<ID2D1Bitmap1> Upload(GpuDevice& gpu, const StagingImage& staging) {
 }  // namespace
 
 GpuImage::GpuImage(GpuDevice& gpu, const std::vector<StagingFrame>& frames, const ImageInfo& info)
-    : info_(info), pixelRatio_(float(frames.at(0).image.width) / float(info.width)) {
+    : info_(info), pixelRatio_(float(frames.at(0).width) / float(info.width)) {
     for (const auto& staging : frames) {
-        frames_.push_back({{Upload(gpu, staging.image)}, staging.delayMs});
-        bytes_ += uint64_t(staging.image.width) * staging.image.height * 4;
+        frames_.push_back({{Upload(gpu, staging)}, staging.delayMs});
+        bytes_ += uint64_t(staging.width) * staging.height * 4;
     }
     if (frames_.size() > 1)
         return;  // las animaciones no llevan mips: ahorra memoria y tiempo de subida
@@ -45,8 +63,8 @@ GpuImage::GpuImage(GpuDevice& gpu, const std::vector<StagingFrame>& frames, cons
     // Cada nivel es el anterior reducido a la mitad en GPU (bilineal al 50 % = promedio de 2×2),
     // hasta que el lado mayor baja de 32 px. Sin cadena de mips intermedia ni copias extra.
     auto& levels = frames_[0].levels;
-    uint32_t width = frames[0].image.width;
-    uint32_t height = frames[0].image.height;
+    uint32_t width = frames[0].width;
+    uint32_t height = frames[0].height;
     auto* dc = gpu.dc();
     const auto levelProps = D2D1::BitmapProperties1(
         D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(kImageFormat, D2D1_ALPHA_MODE_PREMULTIPLIED));

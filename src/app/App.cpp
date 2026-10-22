@@ -144,7 +144,7 @@ void App::openFile(const std::wstring& path) {
 void App::openDialog() {
     auto dialog = wil::CoCreateInstance<IFileOpenDialog>(CLSID_FileOpenDialog);
     const COMDLG_FILTERSPEC filters[] = {
-        {L"Imágenes", L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.apng;*.gif;*.webp;*.tif;*.tiff;*.bmp;*.dib;*.ico;*.jxr;*.wdp;*.dds"},
+        {L"Imágenes", L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.apng;*.gif;*.webp;*.avif;*.jxl;*.tif;*.tiff;*.bmp;*.dib;*.ico;*.jxr;*.wdp;*.dds"},
         {L"Todos los archivos", L"*.*"},
     };
     dialog->SetFileTypes(ARRAYSIZE(filters), filters);
@@ -334,9 +334,9 @@ void App::updateTitle() {
             const wchar_t* state = !displayedIsPreview_            ? L""
                                    : errors_.contains(currentPath_) ? L" (solo vista reducida)"
                                                                     : L" (cargando…)";
-            std::wstring frames;
+            std::wstring frames = info.hdr ? L" · HDR→SDR" : L"";
             if (displayed_->frameCount() > 1)
-                frames = std::format(L" · {} fotogramas{}", displayed_->frameCount(),
+                frames += std::format(L" · {} fotogramas{}", displayed_->frameCount(),
                                      info.truncatedAnimation ? L" (recortada por memoria)" : L"");
             // Dimensiones tal como se ven, con la orientación EXIF aplicada.
             const bool swap = info.orientation >= 5;

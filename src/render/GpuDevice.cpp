@@ -1,5 +1,7 @@
 #include "render/GpuDevice.h"
 
+#include "render/YuvConverter.h"
+
 #include <wil/result.h>
 
 namespace {
@@ -40,15 +42,18 @@ GpuDevice::GpuDevice() {
     THROW_IF_FAILED(DCompositionCreateDevice(dxgi_.get(), IID_PPV_ARGS(dcomp_.put())));
     THROW_IF_FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                         reinterpret_cast<IUnknown**>(dwrite_.put())));
+    yuvConverter_ = std::make_unique<YuvConverter>(d3d_.get());
 }
 
-StagingImage GpuDevice::createStaging(uint32_t width, uint32_t height) const {
+GpuDevice::~GpuDevice() = default;
+
+StagingImage GpuDevice::createStaging(uint32_t width, uint32_t height, DXGI_FORMAT format) const {
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = width;
     desc.Height = height;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
-    desc.Format = kImageFormat;
+    desc.Format = format;
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;

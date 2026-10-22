@@ -21,9 +21,15 @@ Salida: `build/x64/Release/Visor.exe`.
 
 `Visor.exe [archivo]`, arrastrar y soltar, o Ctrl+O.
 
-Formatos: JPEG (incl. CMYK), PNG, APNG, GIF, WebP (estático y animado), y vía WIC TIFF, BMP, ICO,
-JPEG XR y DDS. Se respeta la orientación EXIF (JPEG, PNG, WebP, WIC) y los perfiles ICC embebidos
-se convierten a sRGB con Little CMS (las imágenes sRGB van por el camino rápido, sin conversión).
+Formatos: JPEG (incl. CMYK), PNG, APNG, GIF, WebP, AVIF y JPEG XL (estáticos y animados), y vía WIC
+TIFF, BMP, ICO, JPEG XR y DDS. Se respeta la orientación EXIF (y `irot`/`imir` en AVIF) y los
+perfiles ICC embebidos se convierten a sRGB con Little CMS (las imágenes sRGB van por el camino
+rápido, sin conversión).
+
+AVIF se convierte en la GPU desde los planos YUV de dav1d (8–12 bits, BT.601/709/2020, rango
+limitado o completo) con un shader propio (`src/render/Yuv.hlsl`). El contenido HDR (PQ/HLG, gama
+BT.2020 o P3) se lleva a SDR con la misma curva en AVIF y JPEG XL: blanco de referencia 203 nits,
+rodilla al 75 % y pico de 1000 nits salvo que los metadatos digan otro.
 
 Al abrir un archivo se lista su carpeta (orden natural, como el Explorador) y se vigilan los cambios.
 Las imágenes vecinas (±2) se precargan en VRAM: pasar a la siguiente cuesta un frame.

@@ -1,7 +1,9 @@
 #include "decode/Decoder.h"
 
+#include "decode/AvifDecoder.h"
 #include "decode/GifDecoder.h"
 #include "decode/JpegDecoder.h"
+#include "decode/JxlImageDecoder.h"
 #include "decode/PngDecoder.h"
 #include "decode/WebpDecoder.h"
 #include "decode/WicDecoder.h"
@@ -17,12 +19,16 @@ std::unique_ptr<IDecoder> CreateDecoder(std::span<const uint8_t> bytes) {
         return std::make_unique<GifDecoder>(bytes);
     if (WebpDecoder::Probe(bytes))
         return std::make_unique<WebpDecoder>(bytes);
+    if (AvifDecoder::Probe(bytes))
+        return std::make_unique<AvifDecoder>(bytes);
+    if (JxlImageDecoder::Probe(bytes))
+        return std::make_unique<JxlImageDecoder>(bytes);
     // Respaldo universal: TIFF, BMP, ICO, JPEG XR, DDS y los códecs instalados en el sistema.
     return WicDecoder::Create(bytes);
 }
 
 bool IsSupportedExtension(std::wstring_view extension) {
-    for (const wchar_t* known : {L"jpg", L"jpeg", L"jpe", L"jfif", L"png", L"apng", L"gif", L"webp", L"tif",
+    for (const wchar_t* known : {L"jpg", L"jpeg", L"jpe", L"jfif", L"png", L"apng", L"gif", L"webp", L"avif", L"jxl", L"tif",
                                  L"tiff", L"bmp", L"dib", L"ico", L"jxr", L"wdp", L"dds"}) {
         if (extension == known)
             return true;

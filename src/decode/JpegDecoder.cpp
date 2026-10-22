@@ -80,6 +80,8 @@ bool JpegDecoder::decompress(uint8_t* data, uint32_t pitch, int pixelFormat) {
     return tj3GetErrorCode(handle_) == TJERR_WARNING;
 }
 
+// Sin vía YUV: se midió (Fase 4) que la conversión SIMD de TurboJPEG es tan barata que decodificar
+// a planos no gana tiempo, y la subida YUV añade ~10 ms en la primera imagen. La GPU solo convierte AVIF.
 bool JpegDecoder::decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) {
     if (stop.stop_requested())
         return false;

@@ -22,8 +22,51 @@ find_package(wil CONFIG REQUIRED)
 find_package(WebP CONFIG REQUIRED)
 find_package(GIF REQUIRED)
 find_package(lcms2 CONFIG REQUIRED)
+find_package(libavif CONFIG REQUIRED)
+find_package(hwy CONFIG REQUIRED)
+find_package(unofficial-brotli CONFIG REQUIRED)
+
+# libjxl solo trae pkg-config en vcpkg: se enlaza a mano (estático).
+find_path(JXL_INCLUDE_DIR jxl/decode.h REQUIRED)
+foreach(_lib IN ITEMS jxl jxl_cms jxl_threads)
+  find_library(JXL_${_lib}_RELEASE NAMES ${_lib} ${_lib}-static
+    PATHS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/lib" NO_DEFAULT_PATH REQUIRED)
+  find_library(JXL_${_lib}_DEBUG NAMES ${_lib} ${_lib}-static
+    PATHS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/debug/lib" NO_DEFAULT_PATH REQUIRED)
+endforeach()
+add_library(libjxl INTERFACE)
+target_include_directories(libjxl INTERFACE "${JXL_INCLUDE_DIR}")
+target_compile_definitions(libjxl INTERFACE JXL_STATIC_DEFINE JXL_CMS_STATIC_DEFINE JXL_THREADS_STATIC_DEFINE)
+foreach(_lib IN ITEMS jxl jxl_cms jxl_threads)
+  target_link_libraries(libjxl INTERFACE optimized "${JXL_${_lib}_RELEASE}" debug "${JXL_${_lib}_DEBUG}")
+endforeach()
+target_link_libraries(libjxl INTERFACE hwy::hwy unofficial::brotli::brotlidec unofficial::brotli::brotlienc lcms2::lcms2)
+
+# Shaders HLSL compilados con fxc del Windows SDK a cabeceras con el bytecode.
+set(_kits_bin "$ENV{ProgramFiles\(x86\)}/Windows Kits/10/bin")
+find_program(FXC fxc REQUIRED
+  HINTS "${_kits_bin}/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64" "${_kits_bin}/x64")
+set(SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+file(MAKE_DIRECTORY "${SHADER_DIR}")
+set(SHADER_HEADERS)
+foreach(_shader IN ITEMS "YuvVs|vs_4_0|VsMain" "YuvPs|ps_4_0|PsMain")
+  string(REPLACE "|" ";" _parts "${_shader}")
+  list(GET _parts 0 _name)
+  list(GET _parts 1 _profile)
+  list(GET _parts 2 _entry)
+  add_custom_command(
+    OUTPUT "${SHADER_DIR}/${_name}.h"
+    COMMAND "${FXC}" /nologo /O3 /WX /T ${_profile} /E ${_entry} /Vn k${_name}
+            /Fh "${SHADER_DIR}/${_name}.h" "${CMAKE_CURRENT_SOURCE_DIR}/src/render/Yuv.hlsl"
+    DEPENDS src/render/Yuv.hlsl
+    COMMENT "fxc ${_name}")
+  list(APPEND SHADER_HEADERS "${SHADER_DIR}/${_name}.h")
+endforeach()
 
 add_executable(Visor WIN32
+  ${SHADER_HEADERS}
+  src/render/Yuv.hlsl
+  src/render/YuvConverter.cpp
   src/app/main.cpp
   src/app/App.cpp
   src/app/Window.cpp
@@ -37,6 +80,8 @@ add_executable(Visor WIN32
   src/pipeline/ImageCache.cpp
   src/pipeline/FolderModel.cpp
   src/decode/Decoder.cpp
+  src/decode/AvifDecoder.cpp
+  src/decode/JxlImageDecoder.cpp
   src/decode/ColorManager.cpp
   src/decode/Exif.cpp
   src/decode/GifDecoder.cpp
@@ -46,7 +91,8 @@ add_executable(Visor WIN32
   src/decode/WicDecoder.cpp
 )
 
-target_include_directories(Visor PRIVATE src)
+target_include_directories(Visor PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}")
+set_source_files_properties(src/render/Yuv.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 target_compile_definitions(Visor PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(Visor PRIVATE /W4 /permissive- /utf-8 /MP /EHsc)
 set_property(TARGET Visor PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
@@ -58,5 +104,7 @@ target_link_libraries(Visor PRIVATE
   WebP::webp WebP::webpdemux
   GIF::GIF
   lcms2::lcms2
+  avif
+  libjxl
   d3d11 dxgi d2d1 dwrite dcomp dwmapi shlwapi windowscodecs propsys
 )

@@ -2,6 +2,7 @@
 
 #include "decode/Decoder.h"
 #include "render/GpuDevice.h"
+#include "render/GpuImage.h"
 
 #include <condition_variable>
 #include <functional>

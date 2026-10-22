@@ -5,7 +5,13 @@
   "dependencies": [
     "giflib",
     "lcms",
+    {
+      "name": "libavif",
+      "default-features": false,
+      "features": ["dav1d"]
+    },
     "libjpeg-turbo",
+    "libjxl",
     "libspng",
     "libwebp",
     "wil"

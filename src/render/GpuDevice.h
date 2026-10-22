@@ -8,6 +8,9 @@
 #include <wil/com.h>
 
 #include <cstdint>
+#include <memory>
+
+class YuvConverter;
 
 // Formato único de las imágenes en GPU en esta fase: BGRA8 premultiplicado.
 inline constexpr DXGI_FORMAT kImageFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -17,11 +20,6 @@ struct StagingImage {
     wil::com_ptr<ID3D11Texture2D> texture;
     uint32_t width = 0;
     uint32_t height = 0;
-};
-
-struct StagingFrame {
-    StagingImage image;
-    uint32_t delayMs = 0;  // 0 en imágenes estáticas
 };
 
 // Exclusión mutua sobre el contexto inmediato D3D11, compartida con Direct2D.
@@ -39,6 +37,7 @@ private:
 class GpuDevice {
 public:
     GpuDevice();
+    ~GpuDevice();
 
     ID3D11Device* d3d() const { return d3d_.get(); }
     ID3D11DeviceContext* context() const { return context_.get(); }
@@ -50,8 +49,10 @@ public:
 
     GpuLock lock() const { return GpuLock(multithread_.get()); }
 
+    const YuvConverter& yuvConverter() const { return *yuvConverter_; }
+
     // Seguros desde cualquier hilo.
-    StagingImage createStaging(uint32_t width, uint32_t height) const;
+    StagingImage createStaging(uint32_t width, uint32_t height, DXGI_FORMAT format = kImageFormat) const;
     // Devuelve memoria write-combined: solo escribir, nunca leer. nullptr si falla.
     void* map(const StagingImage& image, uint32_t& pitch) const;
     void unmap(const StagingImage& image) const;
@@ -67,4 +68,5 @@ private:
     wil::com_ptr<ID2D1DeviceContext> dc_;
     wil::com_ptr<IDCompositionDevice> dcomp_;
     wil::com_ptr<IDWriteFactory> dwrite_;
+    std::unique_ptr<YuvConverter> yuvConverter_;
 };

@@ -13,16 +13,40 @@ struct ImageInfo {
     bool animated = false;
     bool truncatedAnimation = false;  // lo marca el scheduler al alcanzar el límite de memoria
     uint8_t orientation = 1;  // EXIF 1–8; se aplica en la vista, nunca a los píxeles
+    bool hdr = false;         // PQ/HLG, mostrado con tone-mapping a SDR
     const wchar_t* format = L"";
 };
 
 enum class FrameResult { Frame, End, Error };
 
-// Destino de la decodificación: BGRA8 premultiplicado, normalmente la textura staging mapeada.
-// Es memoria write-combined: los decodificadores solo deben escribir en ella, de forma secuencial.
+enum class Transfer : uint8_t { Srgb, Pq, Hlg };
+enum class Primaries : uint8_t { Bt709, Bt2020, DisplayP3 };
+
+// Planos YUV que un decodificador entrega tal cual para convertirlos en la GPU
+// (la mitad de bytes que BGRA en 4:2:0 y sin conversión de color en la CPU).
+struct YuvLayout {
+    uint32_t planeWidth[4] = {};  // Y, U, V, A; 0 = plano ausente
+    uint32_t planeHeight[4] = {};
+    uint32_t chromaShiftX = 0, chromaShiftY = 0;  // 4:2:0 = 1,1; 4:2:2 = 1,0
+    bool sixteenBit = false;  // muestras de 16 bits (10/12 bits útiles) en vez de 8
+    uint8_t bitDepth = 8;
+    bool fullRange = true;
+    bool identity = false;  // GBR, sin matriz
+    float kr = 0.299f, kb = 0.114f;  // BT.601
+    Transfer transfer = Transfer::Srgb;
+    Primaries primaries = Primaries::Bt709;
+    float peakNits = 1000;  // PQ: luminancia máxima para el tone-mapping
+    bool alphaPremultiplied = false;
+};
+
+// Destino de la decodificación, normalmente las texturas staging mapeadas: BGRA8 premultiplicado,
+// o los planos que el decodificador declaró en yuvLayout(). Es memoria write-combined:
+// los decodificadores solo deben escribir en ella, de forma secuencial.
 struct DecodeTarget {
-    uint8_t* data;
+    uint8_t* data;  // BGRA8, o plano Y
     uint32_t pitch;
+    uint8_t* planes[3] = {};  // U, V, A
+    uint32_t planePitch[3] = {};
 };
 
 // Tamaño de un lado decodificado a escala 1/denominator (redondeo hacia arriba, como libjpeg).
@@ -36,6 +60,8 @@ public:
     virtual bool readInfo(ImageInfo& info) = 0;
     // Mayor denominador de escala que el formato decodifica sin coste extra (1 = solo tamaño completo).
     virtual uint32_t maxScaleDenominator() const { return 1; }
+    // true si a esa escala entregará planos YUV (vale para todos los fotogramas) en vez de BGRA8.
+    virtual bool yuvLayout(uint32_t /*denominator*/, YuvLayout& /*layout*/) { return false; }
     // `denominator` es una potencia de 2 <= maxScaleDenominator(). En animaciones, el primer fotograma.
     virtual bool decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) = 0;
     // Solo si info.animated: el siguiente fotograma (empezando por el primero), ya compuesto

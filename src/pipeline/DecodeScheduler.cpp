@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 
 namespace {
 
@@ -15,32 +16,83 @@ using Clock = std::chrono::steady_clock;
 // Límite de memoria de una animación: el resto de fotogramas se descarta y se repiten los primeros.
 constexpr uint64_t kMaxAnimationBytes = 256ull << 20;
 
-// Fotogramas de una animación, cada uno en su textura staging.
-void DecodeFrames(const GpuDevice& gpu, IDecoder& decoder, DecodeOutput& out, const std::stop_token& stop) {
+// Texturas staging de un fotograma (BGRA8 o planos YUV), mapeadas mientras vive el objeto.
+class FrameWriter {
+public:
+    FrameWriter(const GpuDevice& gpu, uint32_t width, uint32_t height, const std::optional<YuvLayout>& yuv)
+        : gpu_(gpu) {
+        frame_.width = width;
+        frame_.height = height;
+        frame_.yuv = yuv;
+        if (!yuv) {
+            frame_.planes.push_back(gpu.createStaging(width, height));
+        } else {
+            const DXGI_FORMAT format = yuv->sixteenBit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+            for (int i = 0; i < 4; ++i)
+                frame_.planes.push_back(yuv->planeWidth[i] ? gpu.createStaging(yuv->planeWidth[i], yuv->planeHeight[i], format)
+                                                           : StagingImage{});
+        }
+        uint8_t** pointers[4] = {&target_.data, &target_.planes[0], &target_.planes[1], &target_.planes[2]};
+        uint32_t* pitches[4] = {&target_.pitch, &target_.planePitch[0], &target_.planePitch[1], &target_.planePitch[2]};
+        for (size_t i = 0; i < frame_.planes.size(); ++i) {
+            if (!frame_.planes[i].texture)
+                continue;
+            *pointers[i] = static_cast<uint8_t*>(gpu.map(frame_.planes[i], *pitches[i]));
+            if (!*pointers[i]) {
+                ok_ = false;
+                return;
+            }
+            mapped_ = i + 1;
+        }
+    }
+    ~FrameWriter() { unmap(); }
+
+    bool ok() const { return ok_; }
+    const DecodeTarget& target() const { return target_; }
+    StagingFrame take() {
+        unmap();
+        return std::move(frame_);
+    }
+
+private:
+    void unmap() {
+        for (size_t i = 0; i < mapped_; ++i) {
+            if (frame_.planes[i].texture)
+                gpu_.unmap(frame_.planes[i]);
+        }
+        mapped_ = 0;
+    }
+
+    const GpuDevice& gpu_;
+    StagingFrame frame_;
+    DecodeTarget target_{};
+    size_t mapped_ = 0;
+    bool ok_ = true;
+};
+
+// Fotogramas de una animación, cada uno en sus texturas staging.
+void DecodeFrames(const GpuDevice& gpu, IDecoder& decoder, const std::optional<YuvLayout>& yuv, DecodeOutput& out,
+                  const std::stop_token& stop) {
     const uint64_t frameBytes = uint64_t(out.info.width) * out.info.height * 4;
     for (;;) {
         if (!out.frames.empty() && uint64_t(out.frames.size() + 1) * frameBytes > kMaxAnimationBytes) {
             out.info.truncatedAnimation = true;
             return;
         }
-        StagingFrame frame{gpu.createStaging(out.info.width, out.info.height)};
-        uint32_t pitch = 0;
-        auto* data = static_cast<uint8_t*>(gpu.map(frame.image, pitch));
-        if (!data) {
+        FrameWriter writer(gpu, out.info.width, out.info.height, yuv);
+        if (!writer.ok()) {
             out.error = L"No se pudo mapear la textura.";
             return;
         }
-        FrameResult result;
-        {
-            auto unmap = wil::scope_exit([&] { gpu.unmap(frame.image); });
-            result = SafeDecodeNextFrame(decoder, {data, pitch}, frame.delayMs, stop);
-        }
+        uint32_t delayMs = 0;
+        const FrameResult result = SafeDecodeNextFrame(decoder, writer.target(), delayMs, stop);
         if (result != FrameResult::Frame) {
             if (out.frames.empty())
                 out.error = L"No se pudo decodificar la imagen.";
             return;
         }
-        out.frames.push_back(std::move(frame));
+        out.frames.push_back(writer.take());
+        out.frames.back().delayMs = delayMs;
         if (stop.stop_requested())
             return;
     }
@@ -78,22 +130,18 @@ DecodeOutput Run(const GpuDevice& gpu, const DecodeJob& job, const std::stop_tok
             }
             const uint32_t width = ScaledSize(out.info.width, denominator);
             const uint32_t height = ScaledSize(out.info.height, denominator);
+            std::optional<YuvLayout> yuv;
+            if (YuvLayout layout; !out.skipped && decoder->yuvLayout(denominator, layout))
+                yuv = layout;
             if (out.skipped) {
             } else if (width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
                 out.error = L"Imagen mayor de 16384 px: requiere teselado (fase 6).";
             } else if (out.info.animated) {
-                DecodeFrames(gpu, *decoder, out, stop);
+                DecodeFrames(gpu, *decoder, yuv, out, stop);
             } else {
-                StagingFrame frame{gpu.createStaging(width, height)};
-                uint32_t pitch = 0;
-                auto* data = static_cast<uint8_t*>(gpu.map(frame.image, pitch));
-                bool ok = false;
-                if (data) {
-                    auto unmap = wil::scope_exit([&] { gpu.unmap(frame.image); });
-                    ok = SafeDecode(*decoder, {data, pitch}, denominator, stop);
-                }
-                if (ok)
-                    out.frames.push_back(std::move(frame));
+                FrameWriter writer(gpu, width, height, yuv);
+                if (writer.ok() && SafeDecode(*decoder, writer.target(), denominator, stop))
+                    out.frames.push_back(writer.take());
                 else
                     out.error = L"No se pudo decodificar la imagen.";
             }

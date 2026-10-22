@@ -6,8 +6,12 @@ zlib            zlib License                          https://zlib.net
 libwebp         BSD 3-Clause                          https://chromium.googlesource.com/webm/libwebp
 giflib          MIT                                   https://giflib.sourceforge.net
 Little CMS      MIT                                   https://www.littlecms.com
+libavif         BSD 2-Clause                          https://github.com/AOMediaCodec/libavif
+dav1d           BSD 2-Clause                          https://code.videolan.org/videolan/dav1d
+libjxl          BSD 3-Clause                          https://github.com/libjxl/libjxl
+Highway         Apache 2.0 / BSD 3-Clause             https://github.com/google/highway
+Brotli          MIT                                   https://github.com/google/brotli
 WIL             MIT                                   https://github.com/microsoft/wil
 
 Previstas en fases posteriores:
-libavif (BSD-2), dav1d (BSD-2), libjxl (BSD-3),
 libheif (LGPL-3.0, enlazada como DLL), libde265 (LGPL-3.0, enlazada como DLL).

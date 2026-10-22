@@ -3,7 +3,16 @@
 #include "decode/Decoder.h"
 #include "render/GpuDevice.h"
 
+#include <optional>
 #include <vector>
+
+// Un fotograma decodificado en texturas staging, listo para subir a VRAM.
+struct StagingFrame {
+    std::vector<StagingImage> planes;  // BGRA8: uno; YUV: Y, U, V, A (los ausentes, vacíos)
+    std::optional<YuvLayout> yuv;
+    uint32_t width = 0, height = 0;    // tamaño decodificado (menor que el lógico en una vista previa)
+    uint32_t delayMs = 0;              // 0 en imágenes estáticas
+};
 
 // Imagen residente en VRAM: uno o varios fotogramas; los estáticos con su pirámide de mips.
 // Puede ser una vista previa reducida: se dibuja siempre con el tamaño lógico de la imagen original.

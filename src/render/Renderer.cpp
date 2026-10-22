@@ -1,6 +1,7 @@
 #include "render/Renderer.h"
 
 #include "render/GpuImage.h"
+#include "render/YuvConverter.h"
 
 #include <dxgi1_3.h>
 #include <wincodec.h>
@@ -86,10 +87,18 @@ void Renderer::warmUp(D2D1_COLOR_F background) {
     const auto pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
     const auto sourceProps = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, pixelFormat);
     const auto targetProps = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, pixelFormat);
-    wil::com_ptr<ID2D1Bitmap1> source, target;
+    wil::com_ptr<ID2D1Bitmap1> source, target, converted;
     if (FAILED(dc->CreateBitmap(D2D1::SizeU(128, 128), nullptr, 0, &sourceProps, source.put())) ||
         FAILED(dc->CreateBitmap(D2D1::SizeU(64, 64), nullptr, 0, &targetProps, target.put())))
         return;
+    // Pase YUV en D3D seguido de un dibujo D2D desde su salida: la primera vez cuesta ~10 ms.
+    wil::com_ptr<ID3D11Texture2D> yuvOutput;
+    {
+        auto guard = gpu_.lock();
+        yuvOutput = gpu_.yuvConverter().warmUp(gpu_.context());
+    }
+    if (yuvOutput)
+        dc->CreateBitmapFromDxgiSurface(yuvOutput.query<IDXGISurface>().get(), &sourceProps, converted.put());
 
     const auto dest = D2D1::RectF(0.0f, 0.0f, 64.0f, 64.0f);
     dc->SetTarget(target.get());
@@ -98,6 +107,8 @@ void Renderer::warmUp(D2D1_COLOR_F background) {
     // Los mismos caminos que usan GpuImage (copia + lineal) y render() (cada interpolación).
     dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
     dc->DrawBitmap(source.get(), &dest, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
+    if (converted)
+        dc->DrawBitmap(converted.get(), &dest, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
     dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
     dc->DrawBitmap(source.get(), &dest, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
     dc->DrawBitmap(source.get(), &dest, 1.0f, D2D1_INTERPOLATION_MODE_CUBIC, nullptr, nullptr);
