@@ -58,6 +58,8 @@ std::unique_ptr<Session> Open(HANDLE file, HostReply& reply) {
     reply.hasAlpha = info.hasAlpha;
     reply.orientation = info.orientation;
     reply.hdr = info.hdr;
+    reply.hdrOutput = session->decoder->supportsHdrOutput();
+    reply.peakNits = info.peakNits;
     return session;
 }
 
@@ -66,7 +68,11 @@ bool Decode(Session& session, const HostRequest& request) {
     auto* view = static_cast<uint8_t*>(MapViewOfFile(section.get(), FILE_MAP_WRITE, 0, 0, 0));
     if (!view)
         return false;
-    const bool ok = SafeDecode(*session.decoder, {view, request.pitch}, request.denominator, std::stop_token{});
+    DecodeTarget target{view, request.pitch};
+    target.format = request.pixelFormat == uint32_t(PixelFormat::Rgba16F) && session.decoder->supportsHdrOutput()
+                        ? PixelFormat::Rgba16F
+                        : PixelFormat::Bgra8;
+    const bool ok = SafeDecode(*session.decoder, target, request.denominator, std::stop_token{});
     UnmapViewOfFile(view);
     return ok;
 }

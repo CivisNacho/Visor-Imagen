@@ -31,6 +31,23 @@ limitado o completo) con un shader propio (`src/render/Yuv.hlsl`). El contenido 
 BT.2020 o P3) se lleva a SDR con la misma curva en AVIF y JPEG XL: blanco de referencia 203 nits,
 rodilla al 75 % y pico de 1000 nits salvo que los metadatos digan otro.
 
+### Color y HDR
+
+En una pantalla con HDR activado, la salida es scRGB en float 16. Las imágenes HDR (AVIF, JPEG XL y HEIC con
+PQ/HLG) se decodifican en float 16 sin tone-mapping. El contenido SDR y el blanco de referencia HDR
+(203 nits) se muestran al nivel de «brillo del contenido SDR» de Windows, y solo las luces que superan
+el pico de la pantalla se comprimen, con la misma curva. Si la ventana pasa a otra pantalla o cambia el
+modo HDR, se adapta sola.
+
+En SDR, si la pantalla tiene un perfil ICC que no es sRGB y Windows no gestiona ya el color (gestión
+automática del color), la salida pasa por una LUT 3D sRGB → perfil (Little CMS, colorimétrico relativo).
+
+### Arranque
+
+El dispositivo D3D11 (100–200 ms en el driver) se crea en otro hilo mientras se muestra la ventana y
+empieza a decodificarse la primera imagen, que mientras tanto se escribe en RAM y se copia a la
+textura al final. La ventana es visible a los ~85 ms de lanzar el proceso.
+
 ### Decodificación aislada
 
 PSD/PSB (parser propio) y HEIC (libheif + libde265, en DLL por ser LGPL) se decodifican en
@@ -123,6 +140,11 @@ Con `--zoom Z` (p. ej. `--zoom 1` para el 100 %) el volcado se hace con ese zoom
 todos los tiles visibles subidos. `--show-ui`, `--show-info` y `--show-help` muestran la interfaz
 (esperando a que estén las miniaturas), el panel de información o los atajos. Con `--progressive` los tiles los sube el bucle normal de la
 aplicación (8 por fotograma) y el volcado se hace al terminar, indicando cuántos fotogramas hicieron falta.
+
+`--hdr` simula una pantalla HDR (blanco SDR de 200 nits y pico de 600, o el de `--display-peak N`):
+el volcado muestra la salida recortada en el blanco SDR y el informe da el pico en nits. `--icc perfil.icc`
+simula una pantalla con ese perfil. El informe de `--bench` incluye la pantalla detectada y las fases
+del arranque.
 
 `Visor.exe --dump salida.png <archivo>` dibuja la imagen fuera de pantalla (sin ventana visible ni
 robar el foco), guarda el frame como PNG y sale. Sirve para pruebas de regresión visual.

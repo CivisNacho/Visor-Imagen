@@ -50,16 +50,17 @@ find_program(FXC fxc REQUIRED
 set(SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 file(MAKE_DIRECTORY "${SHADER_DIR}")
 set(SHADER_HEADERS)
-foreach(_shader IN ITEMS "YuvVs|vs_4_0|VsMain" "YuvPs|ps_4_0|PsMain")
+foreach(_shader IN ITEMS "YuvVs|vs_4_0|VsMain|Yuv" "YuvPs|ps_4_0|PsMain|Yuv" "OutputPs|ps_4_0|PsMain|Output")
   string(REPLACE "|" ";" _parts "${_shader}")
   list(GET _parts 0 _name)
   list(GET _parts 1 _profile)
   list(GET _parts 2 _entry)
+  list(GET _parts 3 _file)
   add_custom_command(
     OUTPUT "${SHADER_DIR}/${_name}.h"
     COMMAND "${FXC}" /nologo /O3 /WX /T ${_profile} /E ${_entry} /Vn k${_name}
-            /Fh "${SHADER_DIR}/${_name}.h" "${CMAKE_CURRENT_SOURCE_DIR}/src/render/Yuv.hlsl"
-    DEPENDS src/render/Yuv.hlsl
+            /Fh "${SHADER_DIR}/${_name}.h" "${CMAKE_CURRENT_SOURCE_DIR}/src/render/${_file}.hlsl"
+    DEPENDS src/render/${_file}.hlsl
     COMMENT "fxc ${_name}")
   list(APPEND SHADER_HEADERS "${SHADER_DIR}/${_name}.h")
 endforeach()
@@ -67,7 +68,9 @@ endforeach()
 add_executable(Visor WIN32
   ${SHADER_HEADERS}
   src/render/Yuv.hlsl
+  src/render/Output.hlsl
   src/render/YuvConverter.cpp
+  src/render/Display.cpp
   src/app/main.cpp
   src/app/App.cpp
   src/app/Window.cpp
@@ -106,7 +109,7 @@ endfunction()
 
 visor_defaults(Visor)
 target_include_directories(Visor PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-set_source_files_properties(src/render/Yuv.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
+set_source_files_properties(src/render/Yuv.hlsl src/render/Output.hlsl PROPERTIES VS_TOOL_OVERRIDE "None")
 set_property(TARGET Visor PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 
 target_link_libraries(Visor PRIVATE

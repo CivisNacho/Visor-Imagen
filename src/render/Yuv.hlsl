@@ -18,6 +18,7 @@ cbuffer Params : register(b0) {
     uint transfer;       // 0 sRGB sin conversión, 1 sRGB con gama, 2 PQ, 3 HLG
     float peakWhite;     // blanco máximo en múltiplos del blanco SDR (203 nits)
     uint alphaPremultiplied;
+    uint hdrOutput;      // salida float 16 para una pantalla HDR: sin tone-mapping ni recorte
 };
 
 struct VsOut {
@@ -39,6 +40,11 @@ float3 SrgbToLinear(float3 c) {
 
 float3 LinearToSrgb(float3 c) {
     return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+// Curva sRGB simétrica y sin tope (PixelFormat::Rgba16F): conserva los valores > 1 y la gama amplia.
+float3 LinearToSrgbExtended(float3 c) {
+    return sign(c) * LinearToSrgb(abs(c));
 }
 
 // SMPTE ST 2084 → nits / 203 (blanco SDR de referencia, BT.2408).
@@ -81,11 +87,16 @@ float4 PsMain(VsOut i) : SV_Target {
     if (transfer != 0) {
         float3 lin = transfer == 2 ? PqToLinear(rgb) : transfer == 3 ? HlgToLinear(rgb) : SrgbToLinear(saturate(rgb));
         lin = float3(dot(gamut[0].xyz, lin), dot(gamut[1].xyz, lin), dot(gamut[2].xyz, lin));
-        if (transfer >= 2)
-            lin = ToneMap(max(lin, 0));
-        rgb = LinearToSrgb(saturate(lin));
+        if (hdrOutput) {
+            rgb = LinearToSrgbExtended(lin);
+        } else {
+            if (transfer >= 2)
+                lin = ToneMap(max(lin, 0));
+            rgb = LinearToSrgb(saturate(lin));
+        }
     }
-    rgb = saturate(rgb);
+    if (!hdrOutput)
+        rgb = saturate(rgb);
 
     float alpha = alphaScale > 0 ? saturate(planeA.Sample(linearClamp, i.uv * lumaScale) * alphaScale) : 1;
     return float4(alphaPremultiplied ? rgb : rgb * alpha, alpha);

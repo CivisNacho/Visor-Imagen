@@ -1,10 +1,14 @@
 #include "render/Renderer.h"
 
+#include "decode/ColorManager.h"
 #include "render/GpuImage.h"
 #include "render/YuvConverter.h"
+#include "shaders/OutputPs.h"
+#include "shaders/YuvVs.h"
 #include "ui/Overlay.h"
 
-#include <dxgi1_3.h>
+#include <DirectXPackedVector.h>
+#include <dxgi1_4.h>
 #include <wincodec.h>
 #include <wil/resource.h>
 #include <wil/result.h>
@@ -12,9 +16,26 @@
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <format>
 
 namespace {
 constexpr UINT kSwapChainFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+constexpr DXGI_FORMAT kSdrFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+constexpr DXGI_FORMAT kHdrFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+constexpr uint32_t kLutSize = 33;
+constexpr float kScRgbWhiteNits = 80.0f;  // 1.0 en scRGB
+
+// Debe coincidir con el cbuffer de Output.hlsl.
+struct OutputParams {
+    uint32_t mode;
+    float sdrScale;
+    float displayPeak;
+    float contentPeak;
+    float lutScale;
+    float lutOffset;
+    float padding[2];
+};
+static_assert(sizeof(OutputParams) == 32);
 }  // namespace
 
 Renderer::Renderer(GpuDevice& gpu, HWND hwnd, UINT width, UINT height)
@@ -45,8 +66,77 @@ Renderer::Renderer(GpuDevice& gpu, HWND hwnd, UINT width, UINT height)
     THROW_IF_FAILED(dcomp->Commit());
 
     THROW_IF_FAILED(gpu_.dc()->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.75f), textBrush_.put()));
+
+    auto* d3d = gpu_.d3d();
+    THROW_IF_FAILED(d3d->CreateVertexShader(kYuvVs, sizeof(kYuvVs), nullptr, outputVs_.put()));
+    THROW_IF_FAILED(d3d->CreatePixelShader(kOutputPs, sizeof(kOutputPs), nullptr, outputPs_.put()));
+    D3D11_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler.MaxLOD = D3D11_FLOAT32_MAX;
+    THROW_IF_FAILED(d3d->CreateSamplerState(&sampler, sampler_.put()));
+    D3D11_BUFFER_DESC buffer{};
+    buffer.ByteWidth = sizeof(OutputParams);
+    buffer.Usage = D3D11_USAGE_DEFAULT;
+    buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    THROW_IF_FAILED(d3d->CreateBuffer(&buffer, nullptr, constants_.put()));
+
     createTarget();
     setDpi(96);
+}
+
+wil::com_ptr<ID3D11Texture2D> Renderer::createTexture(UINT width, UINT height, DXGI_FORMAT format, UINT bind) const {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = desc.ArraySize = 1;
+    desc.Format = format;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = bind;
+    wil::com_ptr<ID3D11Texture2D> texture;
+    THROW_IF_FAILED(gpu_.d3d()->CreateTexture2D(&desc, nullptr, texture.put()));
+    return texture;
+}
+
+void Renderer::setDisplay(const DisplayInfo& display) {
+    if (display == display_ && (backBufferView_ || target_))
+        return;
+    display_ = display;
+    lutView_.reset();
+    if (!display.hdr && !display.icc.empty()) {
+        // sRGB → perfil del monitor: LUT 3D de 33³ en float 16 (RGBA16 unorm basta y filtra igual).
+        const auto lut = BuildDisplayLut(display.icc, kLutSize);
+        if (!lut.empty()) {
+            D3D11_TEXTURE3D_DESC desc{};
+            desc.Width = desc.Height = desc.Depth = kLutSize;
+            desc.MipLevels = 1;
+            desc.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+            desc.Usage = D3D11_USAGE_IMMUTABLE;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            const D3D11_SUBRESOURCE_DATA data{lut.data(), kLutSize * 8, kLutSize * kLutSize * 8};
+            wil::com_ptr<ID3D11Texture3D> texture;
+            if (SUCCEEDED(gpu_.d3d()->CreateTexture3D(&desc, &data, texture.put())))
+                gpu_.d3d()->CreateShaderResourceView(texture.get(), nullptr, lutView_.put());
+        }
+    }
+    hdrOutput_ = display.hdr;
+
+    gpu_.dc()->SetTarget(nullptr);
+    target_.reset();
+    sceneBitmap_.reset();
+    sceneView_.reset();
+    backBufferView_.reset();
+    {
+        auto guard = gpu_.lock();
+        gpu_.context()->ClearState();
+        gpu_.context()->Flush();
+        THROW_IF_FAILED(swapChain_->ResizeBuffers(0, width_, height_, hdrOutput_ ? kHdrFormat : kSdrFormat, kSwapChainFlags));
+        if (auto swapChain3 = swapChain_.try_query<IDXGISwapChain3>())
+            swapChain3->SetColorSpace1(hdrOutput_ ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                                                  : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    }
+    createTarget();
 }
 
 Renderer::~Renderer() {
@@ -54,12 +144,54 @@ Renderer::~Renderer() {
 }
 
 void Renderer::createTarget() {
-    wil::com_ptr<IDXGISurface> surface;
-    THROW_IF_FAILED(swapChain_->GetBuffer(0, IID_PPV_ARGS(surface.put())));
-    const auto props = D2D1::BitmapProperties1(
-        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    THROW_IF_FAILED(gpu_.dc()->CreateBitmapFromDxgiSurface(surface.get(), &props, target_.put()));
+    if (!composited()) {
+        wil::com_ptr<IDXGISurface> surface;
+        THROW_IF_FAILED(swapChain_->GetBuffer(0, IID_PPV_ARGS(surface.put())));
+        const auto props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                                                   D2D1::PixelFormat(kSdrFormat, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        THROW_IF_FAILED(gpu_.dc()->CreateBitmapFromDxgiSurface(surface.get(), &props, target_.put()));
+        return;
+    }
+    // D2D dibuja en la intermedia; el pase final escribe en el back buffer (en D3D11 el búfer 0 es
+    // siempre el que toca dibujar, así que la vista sirve para todos los fotogramas).
+    const DXGI_FORMAT format = hdrOutput_ ? kHdrFormat : kSdrFormat;
+    const auto scene = createTexture(width_, height_, format, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+    THROW_IF_FAILED(gpu_.d3d()->CreateShaderResourceView(scene.get(), nullptr, sceneView_.put()));
+    const auto props =
+        D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(format, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    THROW_IF_FAILED(gpu_.dc()->CreateBitmapFromDxgiSurface(scene.query<IDXGISurface>().get(), &props, sceneBitmap_.put()));
+    wil::com_ptr<ID3D11Texture2D> backBuffer;
+    THROW_IF_FAILED(swapChain_->GetBuffer(0, IID_PPV_ARGS(backBuffer.put())));
+    THROW_IF_FAILED(gpu_.d3d()->CreateRenderTargetView(backBuffer.get(), nullptr, backBufferView_.put()));
+}
+
+void Renderer::composite(ID3D11ShaderResourceView* scene, ID3D11RenderTargetView* output, UINT width, UINT height,
+                         float contentPeakNits) const {
+    OutputParams params{};
+    params.mode = hdrOutput_ ? 1 : 2;
+    params.sdrScale = display_.sdrWhiteNits / kScRgbWhiteNits;
+    params.displayPeak = display_.maxNits / display_.sdrWhiteNits;
+    // El contenido HDR lleva 1.0 = blanco de referencia (203 nits), que se muestra al nivel del blanco SDR.
+    params.contentPeak = contentPeakNits / kSdrWhiteNits;
+    params.lutScale = float(kLutSize - 1) / float(kLutSize);
+    params.lutOffset = 0.5f / float(kLutSize);
+    auto* context = gpu_.context();
+    context->ClearState();
+    context->UpdateSubresource(constants_.get(), 0, nullptr, &params, 0, 0);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetShader(outputVs_.get(), nullptr, 0);
+    context->PSSetShader(outputPs_.get(), nullptr, 0);
+    ID3D11ShaderResourceView* views[2] = {scene, lutView_.get()};
+    context->PSSetShaderResources(0, 2, views);
+    ID3D11SamplerState* sampler = sampler_.get();
+    context->PSSetSamplers(0, 1, &sampler);
+    ID3D11Buffer* constants = constants_.get();
+    context->PSSetConstantBuffers(0, 1, &constants);
+    const D3D11_VIEWPORT viewport{0, 0, float(width), float(height), 0, 1};
+    context->RSSetViewports(1, &viewport);
+    context->OMSetRenderTargets(1, &output, nullptr);
+    context->Draw(3, 0);
+    context->ClearState();
 }
 
 void Renderer::resize(UINT width, UINT height) {
@@ -71,7 +203,14 @@ void Renderer::resize(UINT width, UINT height) {
     height_ = height;
     gpu_.dc()->SetTarget(nullptr);
     target_.reset();
-    THROW_IF_FAILED(swapChain_->ResizeBuffers(0, width_, height_, DXGI_FORMAT_UNKNOWN, kSwapChainFlags));
+    sceneBitmap_.reset();
+    sceneView_.reset();
+    backBufferView_.reset();
+    {
+        auto guard = gpu_.lock();
+        gpu_.context()->ClearState();  // ninguna vista del back buffer puede seguir enlazada
+        THROW_IF_FAILED(swapChain_->ResizeBuffers(0, width_, height_, DXGI_FORMAT_UNKNOWN, kSwapChainFlags));
+    }
     createTarget();
 }
 
@@ -131,7 +270,7 @@ bool Renderer::render(const Scene& scene) {
     const auto drawStart = Clock::now();
     lastWaitMs = std::chrono::duration<double, std::milli>(drawStart - waitStart).count();
     auto* dc = gpu_.dc();
-    dc->SetTarget(target_.get());
+    dc->SetTarget(composited() ? sceneBitmap_.get() : target_.get());
     dc->BeginDraw();
     draw(scene);
     if (FAILED(dc->EndDraw()))
@@ -141,6 +280,8 @@ bool Renderer::render(const Scene& scene) {
     {
         // Present usa el contexto inmediato: se serializa con los Map del hilo de carga.
         auto guard = gpu_.lock();
+        if (composited())
+            composite(sceneView_.get(), backBufferView_.get(), width_, height_, scene.contentPeakNits);
         hr = swapChain_->Present(1, 0);
     }
     lastDrawMs = std::chrono::duration<double, std::milli>(presentStart - drawStart).count();
@@ -149,40 +290,98 @@ bool Renderer::render(const Scene& scene) {
 }
 
 bool Renderer::renderToFile(const Scene& scene, const std::wstring& path) {
+    lastDumpError.clear();
+    const auto failed = [&](std::string_view step, HRESULT hr) {
+        if (SUCCEEDED(hr))
+            return false;
+        lastDumpError = std::format("{} 0x{:08X}", step, uint32_t(hr));
+        return true;
+    };
     auto* dc = gpu_.dc();
-    const auto format = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
-    const auto size = D2D1::SizeU(width_, height_);
-    wil::com_ptr<ID2D1Bitmap1> target, readback;
-    const auto targetProps = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, format);
-    const auto readProps = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, format);
-    if (FAILED(dc->CreateBitmap(size, nullptr, 0, &targetProps, target.put())) ||
-        FAILED(dc->CreateBitmap(size, nullptr, 0, &readProps, readback.put())))
+    const DXGI_FORMAT outputFormat = hdrOutput_ ? kHdrFormat : kSdrFormat;
+    // Lo que D2D dibuja: directamente el resultado, o la escena que luego pasa por el pase final.
+    const auto sceneTexture = createTexture(width_, height_, outputFormat, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+    wil::com_ptr<ID2D1Bitmap1> target;
+    const auto targetProps =
+        D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(outputFormat, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (failed("CreateBitmap", dc->CreateBitmapFromDxgiSurface(sceneTexture.query<IDXGISurface>().get(), &targetProps,
+                                                                target.put())))
         return false;
     dc->SetTarget(target.get());
     dc->BeginDraw();
     draw(scene);
     const HRESULT drawn = dc->EndDraw();
     dc->SetTarget(nullptr);
-    if (FAILED(drawn) || FAILED(readback->CopyFromBitmap(nullptr, target.get(), nullptr)))
+    if (failed("EndDraw", drawn))
         return false;
 
-    D2D1_MAPPED_RECT mapped{};
-    if (FAILED(readback->Map(D2D1_MAP_OPTIONS_READ, &mapped)))
+    D3D11_TEXTURE2D_DESC desc{};
+    sceneTexture->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    wil::com_ptr<ID3D11Texture2D> readback;
+    if (failed("CreateTexture2D", gpu_.d3d()->CreateTexture2D(&desc, nullptr, readback.put())))
         return false;
-    auto unmap = wil::scope_exit([&] { readback->Unmap(); });
+    std::vector<uint8_t> pixels(size_t(width_) * height_ * 4);
+    lastDumpPeakNits = 0;
+    {
+        auto guard = gpu_.lock();
+        auto* context = gpu_.context();
+        if (composited()) {
+            const auto output = createTexture(width_, height_, outputFormat, D3D11_BIND_RENDER_TARGET);
+            wil::com_ptr<ID3D11ShaderResourceView> sceneView;
+            wil::com_ptr<ID3D11RenderTargetView> outputView;
+            THROW_IF_FAILED(gpu_.d3d()->CreateShaderResourceView(sceneTexture.get(), nullptr, sceneView.put()));
+            THROW_IF_FAILED(gpu_.d3d()->CreateRenderTargetView(output.get(), nullptr, outputView.put()));
+            composite(sceneView.get(), outputView.get(), width_, height_, scene.contentPeakNits);
+            context->CopyResource(readback.get(), output.get());
+        } else {
+            context->CopyResource(readback.get(), sceneTexture.get());
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (failed("Map", context->Map(readback.get(), 0, D3D11_MAP_READ, 0, &mapped)))
+            return false;
+        for (UINT y = 0; y < height_; ++y) {
+            const auto* row = static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch;
+            uint8_t* out = pixels.data() + size_t(y) * width_ * 4;
+            if (!hdrOutput_) {
+                std::memcpy(out, row, size_t(width_) * 4);
+                continue;
+            }
+            // scRGB → vista SDR: el blanco SDR a 1.0, lo que pasa de ahí se recorta (solo para el PNG).
+            const float toSdr = kScRgbWhiteNits / display_.sdrWhiteNits;
+            const auto* half = reinterpret_cast<const DirectX::PackedVector::HALF*>(row);
+            for (UINT x = 0; x < width_; ++x) {
+                float c[4];
+                for (int i = 0; i < 4; ++i)
+                    c[i] = DirectX::PackedVector::XMConvertHalfToFloat(half[x * 4 + i]);
+                const float alpha = std::clamp(c[3], 0.0f, 1.0f);
+                for (int i = 0; i < 3; ++i) {
+                    if (c[3] > 0)
+                        lastDumpPeakNits = std::max(lastDumpPeakNits, c[i] / c[3] * kScRgbWhiteNits);
+                    const float linear = alpha > 0 ? std::clamp(c[i] / alpha * toSdr, 0.0f, 1.0f) : 0.0f;
+                    out[x * 4 + 2 - i] = uint8_t(std::lround(EncodeExtendedSrgb(linear) * alpha * 255));
+                }
+                out[x * 4 + 3] = uint8_t(std::lround(alpha * 255));
+            }
+        }
+        context->Unmap(readback.get(), 0);
+    }
+    const UINT pitch = width_ * 4;
     auto factory = wil::CoCreateInstanceNoThrow<IWICImagingFactory>(CLSID_WICImagingFactory);
     wil::com_ptr<IWICStream> stream;
     wil::com_ptr<IWICBitmapEncoder> encoder;
     wil::com_ptr<IWICBitmapFrameEncode> frame;
     WICPixelFormatGUID pixelFormat = GUID_WICPixelFormat32bppPBGRA;
-    return factory && SUCCEEDED(factory->CreateStream(stream.put())) &&
-           SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
-           SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.put())) &&
-           SUCCEEDED(encoder->Initialize(stream.get(), WICBitmapEncoderNoCache)) &&
-           SUCCEEDED(encoder->CreateNewFrame(frame.put(), nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) &&
-           SUCCEEDED(frame->SetSize(width_, height_)) && SUCCEEDED(frame->SetPixelFormat(&pixelFormat)) &&
-           SUCCEEDED(frame->WritePixels(height_, mapped.pitch, mapped.pitch * height_, mapped.bits)) &&
-           SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
+    return factory && !failed("CreateStream", factory->CreateStream(stream.put())) &&
+           !failed("Open", stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
+           !failed("Encoder", factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.put())) &&
+           !failed("Encoder", encoder->Initialize(stream.get(), WICBitmapEncoderNoCache)) &&
+           !failed("Frame", encoder->CreateNewFrame(frame.put(), nullptr)) && !failed("Frame", frame->Initialize(nullptr)) &&
+           !failed("Frame", frame->SetSize(width_, height_)) && !failed("Frame", frame->SetPixelFormat(&pixelFormat)) &&
+           !failed("Write", frame->WritePixels(height_, pitch, pitch * height_, pixels.data())) &&
+           !failed("Commit", frame->Commit()) && !failed("Commit", encoder->Commit());
 }
 
 void Renderer::draw(const Scene& scene) {

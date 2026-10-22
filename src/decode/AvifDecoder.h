@@ -18,6 +18,8 @@ public:
     bool yuvLayout(uint32_t denominator, YuvLayout& layout) override;
     bool decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) override;
     FrameResult decodeNextFrame(const DecodeTarget& target, uint32_t& delayMs, const std::stop_token& stop) override;
+    // Solo por la vía YUV: el shader entrega Rgba16F sin tone-mapping.
+    bool supportsHdrOutput() const override { return hdr_ && gpu_; }
 
 private:
     bool write(const DecodeTarget& target);
@@ -25,6 +27,7 @@ private:
     std::span<const uint8_t> bytes_;
     avifDecoder* decoder_;
     bool gpu_ = false;  // planos YUV a la GPU
+    bool hdr_ = false;
     bool needsTransform_ = false;
     uint32_t framesDecoded_ = 0;
 };

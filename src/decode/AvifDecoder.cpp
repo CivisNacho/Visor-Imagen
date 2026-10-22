@@ -78,6 +78,11 @@ bool AvifDecoder::readInfo(ImageInfo& info) {
     info.orientation = Orientation(image);
     info.hdr = image->transferCharacteristics == AVIF_TRANSFER_CHARACTERISTICS_PQ ||
                image->transferCharacteristics == AVIF_TRANSFER_CHARACTERISTICS_HLG;
+    if (info.hdr)
+        info.peakNits = image->transferCharacteristics == AVIF_TRANSFER_CHARACTERISTICS_PQ && image->clli.maxCLL > 0
+                            ? float(image->clli.maxCLL)
+                            : kDefaultPeakNits;
+    hdr_ = info.hdr;
     info.format = info.animated ? L"AVIF animado" : L"AVIF";
     return true;
 }

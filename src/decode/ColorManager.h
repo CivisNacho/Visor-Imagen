@@ -47,6 +47,14 @@ void PremultiplyBgra(uint8_t* p, uint32_t width);
 // Luz lineal [0,1] → sRGB de 8 bits (tabla).
 uint8_t LinearToSrgb8(float value);
 
+// Luz lineal (1.0 = blanco SDR) → curva sRGB extendida, simétrica y sin tope (PixelFormat::Rgba16F).
+float EncodeExtendedSrgb(float linear);
+uint16_t FloatToHalf(float value);
+
+// LUT 3D sRGB → perfil ICC de la pantalla: size³ entradas RGBA16 (r varía más rápido, luego g y b).
+// Vacía si el perfil no es RGB válido o ya es sRGB (no hace falta convertir).
+std::vector<uint16_t> BuildDisplayLut(std::span<const uint8_t> icc, uint32_t size);
+
 // Blanco SDR de referencia (BT.2408) y pico supuesto sin metadatos CLLI, como la vía AVIF.
 inline constexpr float kSdrWhiteNits = 203.0f;
 inline constexpr float kDefaultPeakNits = 1000.0f;
@@ -62,6 +70,8 @@ public:
     HdrToSdr(Transfer transfer, Primaries primaries, float peakNits);
     // Valores codificados normalizados a [0,1] → B, G, R de 8 bits.
     void convert(float r, float g, float b, uint8_t* bgr) const;
+    // Lo mismo sin tone-mapping: luz lineal BT.709 en múltiplos del blanco SDR (para Rgba16F).
+    void linear(float r, float g, float b, float* rgb) const;
 
 private:
     Transfer transfer_;

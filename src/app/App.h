@@ -11,7 +11,9 @@
 #include "view/ViewState.h"
 
 #include <chrono>
+#include <future>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -31,7 +33,7 @@ public:
     LRESULT handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
 private:
-    void createGraphics();
+    void createGraphics(GpuDevice::D3D d3d = {});
     void onDeviceLost();
     void openFile(const std::wstring& path);
     void prewarmIsolation();
@@ -55,6 +57,11 @@ private:
     void syncAnimation();
     D2D1_COLOR_F background() const;
     void viewChanged();
+    // Vuelve a consultar la pantalla (HDR, blanco SDR, perfil ICC) y adapta la salida si cambió.
+    void refreshDisplay();
+    DisplayInfo queryDisplay() const;
+    // Scheduler a la espera de un dispositivo nuevo (que createGraphics entrega).
+    void startScheduler();
     // Barra de título y zona de la imagen bajo ella (al cambiar tamaño, DPI o pantalla completa).
     void updateLayout();
     bool fading(double now) const;
@@ -63,6 +70,7 @@ private:
 
     Window window_;
     std::unique_ptr<GpuDevice> gpu_;
+    std::promise<const GpuDevice*> gpuPromise_;
     std::unique_ptr<Renderer> renderer_;
     std::unique_ptr<ImageCache> cache_;
     FolderModel folder_;
@@ -87,6 +95,10 @@ private:
     size_t fadeFrame_ = 0;
     double fadeStart_ = 0;
     float contentTop_ = 0, layoutWidth_ = -1, layoutHeight_ = -1;  // última disposición aplicada
+
+    // Pantalla: la real o, en pruebas, la forzada con --hdr / --icc.
+    DisplayInfo display_;
+    std::optional<DisplayInfo> forcedDisplay_;
 
     // Interfaz.
     Overlay overlay_;
@@ -116,6 +128,7 @@ private:
     double benchFullMs_ = -1;
     double benchProcessMs_ = -1;
     std::string benchDetail_;
+    std::string benchStartup_;  // fases del arranque (ms desde que se creó el proceso)
     int exitCode_ = 0;
     std::chrono::steady_clock::time_point openStart_;
 

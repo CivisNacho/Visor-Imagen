@@ -3,8 +3,8 @@
 // Mensajes entre Visor.exe y el proceso aislado VisorDecode.exe (named pipe, tamaño fijo).
 //   Open:   el visor duplica el handle del archivo en el hijo; el hijo crea el decodificador
 //           y responde con la información de la imagen.
-//   Decode: el visor crea una sección compartida de width·height·4 bytes y la duplica en el hijo;
-//           el hijo decodifica BGRA8 premultiplicado en ella y responde.
+//   Decode: el visor crea una sección compartida (width·height·4 bytes, u ·8 en Rgba16F) y la duplica
+//           en el hijo; el hijo decodifica en ella en el formato pedido y responde.
 
 #include <cstdint>
 
@@ -21,6 +21,7 @@ struct HostRequest {
     uint64_t handle = 0;  // valor del handle ya duplicado en el hijo
     uint32_t denominator = 1;
     uint32_t pitch = 0;
+    uint32_t pixelFormat = 0;  // PixelFormat
 };
 
 struct HostReply {
@@ -29,5 +30,6 @@ struct HostReply {
     uint32_t width = 0, height = 0;
     uint32_t maxScaleDenominator = 1;
     HostFormat format = HostFormat::Unknown;
-    uint8_t hasAlpha = 0, orientation = 1, hdr = 0, reserved = 0;
+    uint8_t hasAlpha = 0, orientation = 1, hdr = 0, hdrOutput = 0;  // hdrOutput: admite Rgba16F
+    float peakNits = 0;
 };

@@ -47,6 +47,16 @@ void ImageCache::remove(const std::wstring& path) {
     entries_.erase(it);
 }
 
+void ImageCache::removeIf(const std::function<bool(const GpuImage&)>& predicate) {
+    std::erase_if(entries_, [&](const auto& entry) {
+        const Entry& e = entry.second;
+        if (!(e.full && predicate(*e.full)) && !(e.preview && predicate(*e.preview)))
+            return false;
+        used_ -= e.bytes();
+        return true;
+    });
+}
+
 void ImageCache::clear() {
     entries_.clear();
     used_ = 0;

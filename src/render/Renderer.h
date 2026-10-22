@@ -1,10 +1,12 @@
 #pragma once
 
+#include "render/Display.h"
 #include "render/GpuDevice.h"
 
 #include <wil/resource.h>
 
 #include <string>
+#include <string_view>
 #include <string_view>
 
 class GpuImage;
@@ -25,6 +27,8 @@ struct Scene {
     D2D1_MATRIX_3X2_F fadeTransform = D2D1::Matrix3x2F::Identity();
     float fadeZoom = 1.0f;
     float fade = 1.0f;
+    // Pico (nits) del contenido HDR en pantalla en float 16; 0 si no hay. Para ajustarlo a la pantalla.
+    float contentPeakNits = 0;
     bool allTiles = false;  // subir todos los tiles visibles en este fotograma (volcados de prueba)
     // Interfaz encima de la imagen (opcional).
     const Overlay* overlay = nullptr;
@@ -40,13 +44,21 @@ public:
 
     void resize(UINT width, UINT height);
     void setDpi(UINT dpi);
+    // Pantalla en la que está la ventana: HDR (swap chain scRGB en float 16) o SDR, con o sin perfil ICC.
+    void setDisplay(const DisplayInfo& display);
+    bool hdrOutput() const { return hdrOutput_; }
+    bool colorManaged() const { return lutView_ != nullptr; }
     // Devuelve false si hay que recrear el dispositivo.
     bool render(const Scene& scene);
     // Compila por adelantado los shaders de D2D del primer frame y presenta el fondo.
     // Se llama mientras el primer archivo se decodifica, con el hilo de UI ocioso.
     void warmUp(D2D1_COLOR_F background);
     // Dibuja la escena fuera de pantalla y la guarda como PNG (modo --bench --dump, para pruebas).
+    // En HDR, el PNG es la salida scRGB vista en SDR (recortada en el blanco SDR) y lastDumpPeakNits
+    // dice la luminancia máxima que se habría enviado a la pantalla.
     bool renderToFile(const Scene& scene, const std::wstring& path);
+    float lastDumpPeakNits = 0;
+    std::string lastDumpError;  // paso y HRESULT del fallo, para el informe de --bench
     // El último fotograma dejó tiles sin subir: hay que dibujar otro.
     bool tilesPending() const { return tilesPending_; }
 
@@ -60,6 +72,13 @@ private:
 
     void createTarget();
     void draw(const Scene& scene);  // entre BeginDraw y EndDraw
+    // Con salida HDR o perfil ICC la escena se dibuja en una textura intermedia y un pase final la
+    // convierte al espacio de la pantalla.
+    bool composited() const { return hdrOutput_ || lutView_; }
+    wil::com_ptr<ID3D11Texture2D> createTexture(UINT width, UINT height, DXGI_FORMAT format, UINT bind) const;
+    // Pase final (con el lock de GPU tomado).
+    void composite(ID3D11ShaderResourceView* scene, ID3D11RenderTargetView* output, UINT width, UINT height,
+                   float contentPeakNits) const;
 
     GpuDevice& gpu_;
     UINT width_;
@@ -72,4 +91,16 @@ private:
     wil::com_ptr<ID2D1SolidColorBrush> textBrush_;
     wil::com_ptr<IDWriteTextFormat> textFormat_;
     bool tilesPending_ = false;
+
+    DisplayInfo display_;
+    bool hdrOutput_ = false;
+    // Modo compuesto: la escena en una textura intermedia (float 16 en HDR) y el back buffer como destino D3D.
+    wil::com_ptr<ID2D1Bitmap1> sceneBitmap_;
+    wil::com_ptr<ID3D11ShaderResourceView> sceneView_;
+    wil::com_ptr<ID3D11RenderTargetView> backBufferView_;
+    wil::com_ptr<ID3D11ShaderResourceView> lutView_;
+    wil::com_ptr<ID3D11VertexShader> outputVs_;
+    wil::com_ptr<ID3D11PixelShader> outputPs_;
+    wil::com_ptr<ID3D11SamplerState> sampler_;
+    wil::com_ptr<ID3D11Buffer> constants_;
 };

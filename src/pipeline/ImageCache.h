@@ -2,6 +2,7 @@
 
 #include "render/GpuImage.h"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -21,9 +22,15 @@ public:
     void setProtected(std::vector<std::wstring> paths);
     // El archivo cambió en disco: se descarta para volver a decodificarlo.
     void remove(const std::wstring& path);
+    // Descarta las entradas con alguna imagen que cumpla `predicate` (p. ej. HDR al cambiar de pantalla).
+    void removeIf(const std::function<bool(const GpuImage&)>& predicate);
     void clear();
 
     uint64_t budget() const { return budget_; }
+    void setBudget(uint64_t bytes) {
+        budget_ = bytes;
+        evict();
+    }
     uint64_t used() const { return used_; }
 
 private:

@@ -94,10 +94,24 @@ struct JxlImageDecoder::Session {
     // Escribe píxeles de 32 bits consecutivos: apto para la memoria write-combined de la textura.
     static void Store(void* opaque, size_t, size_t x, size_t y, size_t count, const void* pixels) {
         const auto& s = *static_cast<const Session*>(opaque);
-        auto* dst = reinterpret_cast<uint32_t*>(s.target->data + y * s.target->pitch) + x;
         const size_t channels = s.format.num_channels;
         const bool alpha = s.info.alpha_bits > 0;
         const bool premultiply = alpha && !s.info.alpha_premultiplied;
+        if (s.hdr && s.target->format == PixelFormat::Rgba16F) {
+            // Pantalla HDR: sin tone-mapping, en la curva sRGB extendida y float de 16 bits.
+            auto* dst = reinterpret_cast<uint64_t*>(s.target->data + y * s.target->pitch) + x;
+            for (size_t i = 0; i < count; ++i) {
+                const float* p = static_cast<const float*>(pixels) + i * channels;
+                const float a = alpha ? std::clamp(p[channels - 1], 0.0f, 1.0f) : 1.0f;
+                const float k = premultiply ? a : 1.0f;
+                const uint64_t r = FloatToHalf(EncodeExtendedSrgb(p[0] * s.toSdrWhite) * k);
+                const uint64_t g = FloatToHalf(EncodeExtendedSrgb(p[s.gray ? 0 : 1] * s.toSdrWhite) * k);
+                const uint64_t b = FloatToHalf(EncodeExtendedSrgb(p[s.gray ? 0 : 2] * s.toSdrWhite) * k);
+                dst[i] = r | (g << 16) | (b << 32) | (uint64_t(FloatToHalf(a)) << 48);
+            }
+            return;
+        }
+        auto* dst = reinterpret_cast<uint32_t*>(s.target->data + y * s.target->pitch) + x;
         for (size_t i = 0; i < count; ++i) {
             uint32_t r, g, b, a = 255;
             if (s.hdr) {
@@ -145,6 +159,9 @@ bool JxlImageDecoder::readInfo(ImageInfo& info) {
         info.hdr = original.transfer_function == JXL_TRANSFER_FUNCTION_PQ ||
                    original.transfer_function == JXL_TRANSFER_FUNCTION_HLG;
     info.hdr = info.hdr || basic.intensity_target > kSdrIntensityTarget;
+    if (info.hdr)
+        info.peakNits = std::min(basic.intensity_target, kDefaultPeakNits);
+    hdr_ = info.hdr;
     info.width = basic.xsize;
     info.height = basic.ysize;
     info.hasAlpha = basic.alpha_bits > 0;

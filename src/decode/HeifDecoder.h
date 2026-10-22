@@ -18,6 +18,7 @@ public:
 
     bool readInfo(ImageInfo& info) override;
     bool decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) override;
+    bool supportsHdrOutput() const override { return transfer_ != Transfer::Srgb && icc_.empty(); }
 
 private:
     std::span<const uint8_t> bytes_;

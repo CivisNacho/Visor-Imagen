@@ -9,7 +9,7 @@
 
 namespace {
 
-// Debe coincidir con el cbuffer de Yuv.hlsl (128 bytes).
+// Debe coincidir con el cbuffer de Yuv.hlsl (144 bytes).
 struct Params {
     float toRgb[3][4];
     float gamut[3][4];
@@ -19,8 +19,10 @@ struct Params {
     uint32_t transfer;
     float peakWhite;
     uint32_t alphaPremultiplied;
+    uint32_t hdrOutput;
+    uint32_t padding[3];
 };
-static_assert(sizeof(Params) == 128);
+static_assert(sizeof(Params) == 144);
 
 constexpr float kSdrWhiteNits = 203.0f;  // BT.2408
 
@@ -91,6 +93,7 @@ Params BuildParams(const YuvLayout& l, uint32_t width, uint32_t height) {
     }
     p.alphaScale = l.planeWidth[3] ? texMax / maxCode : 0;
     p.alphaPremultiplied = l.alphaPremultiplied;
+    p.hdrOutput = l.hdrOutput;
     return p;
 }
 
@@ -141,7 +144,7 @@ wil::com_ptr<ID3D11Texture2D> YuvConverter::convert(ID3D11DeviceContext* context
     desc.Height = height;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
-    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.Format = layout.hdrOutput ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;

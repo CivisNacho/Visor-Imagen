@@ -252,6 +252,8 @@ bool IsolatedDecoder::readInfo(ImageInfo& info) {
     info.hasAlpha = reply.hasAlpha;
     info.orientation = reply.orientation >= 1 && reply.orientation <= 8 ? reply.orientation : 1;
     info.hdr = reply.hdr;
+    info.peakNits = reply.peakNits;
+    hdrOutput_ = reply.hdrOutput;
     switch (reply.format) {
     case HostFormat::Psd: info.format = L"PSD"; break;
     case HostFormat::Psb: info.format = L"PSB"; break;
@@ -268,8 +270,9 @@ bool IsolatedDecoder::decode(const DecodeTarget& target, uint32_t denominator, c
     const uint32_t width = ScaledSize(width_, denominator);
     const uint32_t height = ScaledSize(height_, denominator);
     // El destino ya es una sección compacta (imagen teselada): el hijo escribe en ella directamente.
-    const bool direct = target.section && target.pitch == width * 4;
-    const uint64_t bytes = uint64_t(width) * height * 4;
+    const uint32_t rowBytes = width * BytesPerPixel(target.format);
+    const bool direct = target.section && target.pitch == rowBytes;
+    const uint64_t bytes = uint64_t(rowBytes) * height;
     wil::unique_handle section;
     if (!direct) {
         section.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, DWORD(bytes >> 32),
@@ -281,7 +284,8 @@ bool IsolatedDecoder::decode(const DecodeTarget& target, uint32_t denominator, c
     request.op = HostOp::Decode;
     request.handle = host_->share(direct ? static_cast<HANDLE>(target.section) : section.get(), FILE_MAP_READ | FILE_MAP_WRITE);
     request.denominator = denominator;
-    request.pitch = width * 4;
+    request.pitch = rowBytes;
+    request.pixelFormat = uint32_t(target.format);
     HostReply reply;
     if (!request.handle || !host_->call(request, reply, kDecodeTimeoutMs, &stop) || !reply.ok)
         return false;
@@ -292,7 +296,7 @@ bool IsolatedDecoder::decode(const DecodeTarget& target, uint32_t denominator, c
     if (!view)
         return false;
     for (uint32_t y = 0; y < height; ++y)
-        std::memcpy(target.data + size_t(y) * target.pitch, view + size_t(y) * width * 4, size_t(width) * 4);
+        std::memcpy(target.data + size_t(y) * target.pitch, view + size_t(y) * rowBytes, rowBytes);
     UnmapViewOfFile(view);
     return true;
 }

@@ -15,6 +15,8 @@
 #include <cmath>
 #include <cwctype>
 #include <format>
+#include <fstream>
+#include <iterator>
 
 namespace {
 
@@ -74,7 +76,9 @@ uint64_t CacheBudget(const GpuDevice& gpu) {
 
 constexpr ULONG_PTR kCopyOpenFile = 0x56495352;  // "VISR": WM_COPYDATA con una ruta a abrir
 constexpr UINT_PTR kChromeTimer = 3;              // ocultar la interfaz / retirar avisos
-constexpr double kFadeSeconds = 0.14;             // fundido entre imágenes, breve
+constexpr double kFadeSeconds = 0.14;
+// Hasta conocer la memoria de vídeo (al crear el dispositivo, unos 100–200 ms después de empezar).
+constexpr uint64_t kStartupCacheBudget = 512ull << 20;             // fundido entre imágenes, breve
 
 // Instancia única: entrega el archivo a una ventana de Visor ya abierta. false si no hay ninguna
 // (o no respondió), y entonces esta instancia abre su propia ventana.
@@ -140,6 +144,21 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
             showUi_ = showInfo_ = true;
         } else if (args[i] == L"--show-help") {
             showUi_ = showHelp_ = true;
+        } else if (args[i] == L"--hdr") {
+            // Pruebas sin pantalla HDR: salida scRGB con blanco SDR de 200 nits y pico de 600.
+            forcedDisplay_ = DisplayInfo{};
+            forcedDisplay_->hdr = forcedDisplay_->osManaged = true;
+            forcedDisplay_->sdrWhiteNits = 200;
+            forcedDisplay_->maxNits = 600;
+        } else if (args[i] == L"--display-peak" && i + 1 < args.size()) {
+            const float peak = std::wcstof(args[++i].c_str(), nullptr);
+            if (forcedDisplay_ && peak > 0)
+                forcedDisplay_->maxNits = peak;
+        } else if (args[i] == L"--icc" && i + 1 < args.size()) {
+            // Pruebas: como si la pantalla tuviera ese perfil ICC.
+            forcedDisplay_ = DisplayInfo{};
+            std::ifstream in(args[++i], std::ios::binary);
+            forcedDisplay_->icc.assign(std::istreambuf_iterator<char>(in), {});
         } else
             file = args[i];
     }
@@ -148,7 +167,16 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
     if (!bench_ && !newWindow_ && !file.empty() && SendToRunningInstance(file))
         return 0;
 
+    const auto mark = [&](const char* phase) {
+        if (bench_)
+            benchStartup_ += std::format("{}={:.1f} ", phase, MsSinceProcessStart());
+    };
+    mark("main");
+    // El dispositivo D3D11 tarda 100–200 ms en el driver: se crea en paralelo con la ventana y con la
+    // decodificación de la primera imagen (que mientras tanto escribe en RAM).
+    auto d3d = std::async(std::launch::async, &GpuDevice::CreateD3D11);
     window_.create(instance, this);
+    mark("window");
     // Los botones de la app en la barra de título reciben clics; el resto de la barra arrastra la ventana.
     window_.setInteractiveTest([this](POINT p) {
         return overlay_.hitTest({float(p.x), float(p.y)}).action != UiAction::None;
@@ -156,21 +184,31 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
     // Las pruebas automáticas no roban el foco; con --dump la ventana queda fuera de la pantalla.
     if (!dumpPath_.empty())
         SetWindowPos(window_.hwnd(), nullptr, -20000, -20000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    createGraphics();
+    overlay_.setDpi(GetDpiForWindow(window_.hwnd()));
     overlay_.setPinned(showUi_);
     if (showInfo_)
         overlay_.toggleInfo();
     if (showHelp_)
         overlay_.toggleHelp();
+    updateLayout();
+    // Visible ya, con Mica y los botones de sistema; el contenido llega con el dispositivo.
     ShowWindow(window_.hwnd(), bench_ ? SW_SHOWNOACTIVATE : showCommand);
+    mark("shown");
 
+    cache_ = std::make_unique<ImageCache>(kStartupCacheBudget);
+    display_ = queryDisplay();  // antes de decodificar: decide el formato de las imágenes HDR
+    startScheduler();
     if (!file.empty())
         openFile(file);
     else
         message_ = kHint;
+    mark("open");
+    createGraphics(d3d.get());
+    mark("graphics");
     if (!displayed_ && message_.empty())
         renderer_->warmUp(background());
     render();
+    mark("first_frame");
 
     MSG msg;
     auto lastTick = Clock::now();
@@ -201,19 +239,78 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
     return exitCode_;
 }
 
-void App::createGraphics() {
+void App::startScheduler() {
+    gpuPromise_ = {};
+    const HWND hwnd = window_.hwnd();
+    scheduler_ = std::make_unique<DecodeScheduler>(gpuPromise_.get_future().share(),
+                                                   [hwnd] { PostMessageW(hwnd, WM_APP_DECODED, 0, 0); });
+    scheduler_->setHdrOutput(display_.hdr);
+}
+
+void App::createGraphics(GpuDevice::D3D d3d) {
     const HWND hwnd = window_.hwnd();
     RECT rc{};
     GetClientRect(hwnd, &rc);
-    gpu_ = std::make_unique<GpuDevice>();
+    const auto mark = [&](const char* phase) {
+        if (bench_ && benchStartup_.size() < 300)
+            benchStartup_ += std::format("{}={:.1f} ", phase, MsSinceProcessStart());
+    };
+    try {
+        gpu_ = std::make_unique<GpuDevice>(std::move(d3d));
+    } catch (...) {
+        gpuPromise_.set_exception(std::current_exception());  // los trabajos que esperaban fallan
+        throw;
+    }
+    gpuPromise_.set_value(gpu_.get());
+    mark("device");
+    if (bench_ && benchStartup_.size() < 300)
+        benchStartup_ += "(" + gpu_->timings + ") ";
     renderer_ = std::make_unique<Renderer>(*gpu_, hwnd, UINT(rc.right), UINT(rc.bottom));
+    mark("swapchain");
     renderer_->setDpi(GetDpiForWindow(hwnd));
-    cache_ = std::make_unique<ImageCache>(CacheBudget(*gpu_));
-    scheduler_ = std::make_unique<DecodeScheduler>(*gpu_, [hwnd] { PostMessageW(hwnd, WM_APP_DECODED, 0, 0); });
+    cache_->setBudget(CacheBudget(*gpu_));
     overlay_.releaseDeviceResources();
     overlay_.setDpi(GetDpiForWindow(hwnd));
     layoutWidth_ = -1;
     updateLayout();
+    mark("scheduler");
+    renderer_->setDisplay(display_);
+    mark("display");
+}
+
+DisplayInfo App::queryDisplay() const {
+    const HMONITOR monitor = MonitorFromWindow(window_.hwnd(), MONITOR_DEFAULTTONEAREST);
+    DisplayInfo display = forcedDisplay_ ? *forcedDisplay_ : QueryDisplay(monitor);
+    display.monitor = monitor;
+    return display;
+}
+
+void App::refreshDisplay() {
+    if (!renderer_)
+        return;
+    DisplayInfo display = queryDisplay();
+    if (display == display_)
+        return;
+    const bool hdrChanged = display.hdr != display_.hdr;
+    display_ = std::move(display);
+    try {
+        renderer_->setDisplay(display_);
+    } catch (...) {
+        onDeviceLost();
+        return;
+    }
+    scheduler_->setHdrOutput(display_.hdr);
+    if (hdrChanged) {
+        // Las imágenes HDR se decodifican distinto en cada modo (float 16 o con tone-mapping a SDR).
+        cache_->removeIf([](const GpuImage& image) { return image.info().hdr; });
+        fadeFrom_.reset();
+        if (displayed_ && displayed_->info().hdr) {
+            displayed_.reset();
+            displayedPath_.clear();
+        }
+        showCurrent();
+    }
+    render();
 }
 
 void App::updateLayout() {
@@ -245,10 +342,12 @@ void App::onDeviceLost() {
         THROW_HR(DXGI_ERROR_DEVICE_REMOVED);
     scheduler_.reset();
     displayed_.reset();
+    fadeFrom_.reset();
     thumbs_.clear();
-    cache_.reset();
+    cache_ = std::make_unique<ImageCache>(kStartupCacheBudget);
     renderer_.reset();
     gpu_.reset();
+    startScheduler();
     createGraphics();
     showCurrent();
 }
@@ -411,6 +510,8 @@ void App::scheduleJobs() {
 
 void App::onDecoded() {
     for (auto& out : scheduler_->takeResults()) {
+        if (out.info.hdr && out.hdrMode != display_.hdr && out.kind != DecodeKind::Thumbnail)
+            continue;  // decodificada para la otra pantalla: se vuelve a pedir
         if (out.kind == DecodeKind::Thumbnail) {
             try {
                 if (out.skipped || !out.error.empty() || out.frames.empty())
@@ -685,6 +786,8 @@ Scene App::makeScene(double now) const {
     scene.transform = view_.transform() * offset;
     scene.zoom = view_.zoom();
     scene.top = contentTop_;
+    if (displayed_ && displayed_->hdrPixels())
+        scene.contentPeakNits = displayed_->info().peakNits;
     if (fadeFrom_ && fading(now)) {
         const float t = std::clamp(float((now - fadeStart_) / kFadeSeconds), 0.0f, 1.0f);
         scene.fade = t * t * (3 - 2 * t);  // smoothstep
@@ -692,6 +795,8 @@ Scene App::makeScene(double now) const {
         scene.fadeFrame = fadeFrame_;
         scene.fadeTransform = fadeTransform_ * offset;
         scene.fadeZoom = fadeZoom_;
+        if (fadeFrom_->hdrPixels())
+            scene.contentPeakNits = std::max(scene.contentPeakNits, fadeFrom_->info().peakNits);
     }
     scene.message = message_;
     scene.background = background();
@@ -774,6 +879,10 @@ void App::benchStep() {
                                 renderer_->lastWaitMs, renderer_->lastDrawMs, renderer_->lastPresentMs,
                                 folder_.size(), cache_->used() >> 20, cache_->budget() >> 20));
         WriteOutput("  " + benchDetail_ + "\n");
+        WriteOutput("  startup: " + benchStartup_ + "\n");
+        WriteOutput(std::format("  display: hdr={} os_managed={} sdr_white={:.0f} peak={:.0f} icc_bytes={} lut={}\n",
+                                display_.hdr ? 1 : 0, display_.osManaged ? 1 : 0, display_.sdrWhiteNits, display_.maxNits,
+                                display_.icc.size(), renderer_->colorManaged() ? 1 : 0));
         PostQuitMessage(exitCode_);
     };
 
@@ -782,7 +891,7 @@ void App::benchStep() {
         benchDetail_ += std::format("progressive_frames={} progressive_ms={:.1f}; ", progressiveFrames_,
                                     MsSince(progressiveStart_));
         prepareOverlay(Now());
-        benchDetail_ += renderer_->renderToFile(makeScene(Now()), dumpPath_) ? "dump=ok" : "dump=error";
+        benchDetail_ += renderer_->renderToFile(makeScene(Now()), dumpPath_) ? "dump=ok" : "dump=error " + renderer_->lastDumpError;
         return finish(-1);
     }
     if (benchPhase_ == 0) {
@@ -811,7 +920,7 @@ void App::benchStep() {
             const std::wstring& error = errors_[currentPath_];
             benchDetail_ += "error=" + std::string(error.begin(), error.end());
             if (displayed_ && displayedPath_ == currentPath_ && !dumpPath_.empty())
-                benchDetail_ += renderer_->renderToFile(makeScene(Now()), dumpPath_) ? "; dump=preview" : "; dump=error";
+                benchDetail_ += renderer_->renderToFile(makeScene(Now()), dumpPath_) ? "; dump=preview" : "; dump=error " + renderer_->lastDumpError;
             return finish(-1);
         }
     }
@@ -833,8 +942,13 @@ void App::benchStep() {
         Scene scene = makeScene(Now());
         scene.allTiles = true;
         const auto dumpStart = Clock::now();
-        benchDetail_ += renderer_->renderToFile(scene, dumpPath_) ? "dump=ok" : "dump=error";
+        benchDetail_ += renderer_->renderToFile(scene, dumpPath_) ? "dump=ok" : "dump=error " + renderer_->lastDumpError;
         benchDetail_ += std::format(" (render={:.1f} ms)", MsSince(dumpStart));
+        if (renderer_->hdrOutput())
+            benchDetail_ += std::format("; hdr: pixels={} peak={:.0f} nits", displayed_ && displayed_->hdrPixels() ? "fp16" : "8bit",
+                                        renderer_->lastDumpPeakNits);
+        if (renderer_->colorManaged())
+            benchDetail_ += "; icc=lut";
         return finish(-1);
     }
     if (benchPhase_ == 1) {
@@ -865,7 +979,18 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_ACTIVATE:
         overlay_.setActive(LOWORD(wp) != WA_INACTIVE);
+        if (LOWORD(wp) != WA_INACTIVE)
+            refreshDisplay();  // el blanco SDR o el perfil pueden haber cambiado en Configuración
         render();
+        break;
+
+    case WM_DISPLAYCHANGE:
+        refreshDisplay();  // HDR activado/desactivado, resolución, otra pantalla
+        break;
+
+    case WM_WINDOWPOSCHANGED:
+        if (renderer_ && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != display_.monitor)
+            refreshDisplay();  // la ventana pasó a otra pantalla
         break;
 
     case WM_SIZE:

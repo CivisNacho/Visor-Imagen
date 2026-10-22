@@ -7,13 +7,21 @@
 #include <dxgi1_2.h>
 #include <wil/com.h>
 
+#include "decode/Decoder.h"
+
 #include <cstdint>
 #include <memory>
+#include <string>
 
 class YuvConverter;
 
-// Formato único de las imágenes en GPU en esta fase: BGRA8 premultiplicado.
+// Formato de las imágenes en GPU: BGRA8 premultiplicado; las HDR en una pantalla HDR, RGBA float 16.
 inline constexpr DXGI_FORMAT kImageFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+inline constexpr DXGI_FORMAT kHdrImageFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+inline DXGI_FORMAT DxgiFormat(PixelFormat format) {
+    return format == PixelFormat::Rgba16F ? kHdrImageFormat : kImageFormat;
+}
 
 // Textura en RAM visible por la GPU donde los decodificadores escriben directamente.
 struct StagingImage {
@@ -36,7 +44,15 @@ private:
 
 class GpuDevice {
 public:
-    GpuDevice();
+    struct D3D {
+        wil::com_ptr<ID3D11Device> device;
+        wil::com_ptr<ID3D11DeviceContext> context;
+    };
+    // Solo el dispositivo D3D11 (lo lento: 100–200 ms en el driver). Se puede llamar desde otro hilo.
+    static D3D CreateD3D11();
+
+    // Con `d3d` vacío crea también el dispositivo D3D11.
+    explicit GpuDevice(D3D d3d = {});
     ~GpuDevice();
 
     ID3D11Device* d3d() const { return d3d_.get(); }
@@ -50,6 +66,9 @@ public:
     GpuLock lock() const { return GpuLock(multithread_.get()); }
 
     const YuvConverter& yuvConverter() const { return *yuvConverter_; }
+
+    // Duración de cada paso de la creación (modo --bench).
+    std::string timings;
 
     // Seguros desde cualquier hilo.
     StagingImage createStaging(uint32_t width, uint32_t height, DXGI_FORMAT format = kImageFormat) const;

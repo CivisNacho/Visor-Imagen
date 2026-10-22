@@ -4,6 +4,9 @@
 
 #include <wil/result.h>
 
+#include <chrono>
+#include <format>
+
 namespace {
 
 HRESULT CreateD3D(D3D_DRIVER_TYPE type, UINT flags, ID3D11Device** device, ID3D11DeviceContext** context) {
@@ -16,15 +19,31 @@ HRESULT CreateD3D(D3D_DRIVER_TYPE type, UINT flags, ID3D11Device** device, ID3D1
 
 }  // namespace
 
-GpuDevice::GpuDevice() {
+GpuDevice::D3D GpuDevice::CreateD3D11() {
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
 #ifndef NDEBUG
     // La capa de depuración solo existe si están instaladas las Graphics Tools.
     if (SUCCEEDED(CreateD3D(D3D_DRIVER_TYPE_NULL, flags | D3D11_CREATE_DEVICE_DEBUG, nullptr, nullptr)))
         flags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
-    if (FAILED(CreateD3D(D3D_DRIVER_TYPE_HARDWARE, flags, d3d_.put(), context_.put())))
-        THROW_IF_FAILED(CreateD3D(D3D_DRIVER_TYPE_WARP, flags, d3d_.put(), context_.put()));
+    D3D d3d;
+    if (FAILED(CreateD3D(D3D_DRIVER_TYPE_HARDWARE, flags, d3d.device.put(), d3d.context.put())))
+        THROW_IF_FAILED(CreateD3D(D3D_DRIVER_TYPE_WARP, flags, d3d.device.put(), d3d.context.put()));
+    return d3d;
+}
+
+GpuDevice::GpuDevice(D3D d3d) {
+    auto last = std::chrono::steady_clock::now();
+    const auto step = [&](const char* name) {
+        const auto now = std::chrono::steady_clock::now();
+        timings += std::format("{}={:.1f} ", name, std::chrono::duration<double, std::milli>(now - last).count());
+        last = now;
+    };
+    if (!d3d.device)
+        d3d = CreateD3D11();
+    d3d_ = std::move(d3d.device);
+    context_ = std::move(d3d.context);
+    step("d3d");
 
     dxgi_ = d3d_.query<IDXGIDevice1>();
     THROW_IF_FAILED(dxgi_->SetMaximumFrameLatency(1));
@@ -38,11 +57,15 @@ GpuDevice::GpuDevice() {
     THROW_IF_FAILED(d2dFactory_->CreateDevice(dxgi_.get(), d2dDevice_.put()));
     THROW_IF_FAILED(d2dDevice_->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, dc_.put()));
     dc_->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+    step("d2d");
 
     THROW_IF_FAILED(DCompositionCreateDevice(dxgi_.get(), IID_PPV_ARGS(dcomp_.put())));
+    step("dcomp");
     THROW_IF_FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                         reinterpret_cast<IUnknown**>(dwrite_.put())));
+    step("dwrite");
     yuvConverter_ = std::make_unique<YuvConverter>(d3d_.get());
+    step("yuv");
 }
 
 GpuDevice::~GpuDevice() = default;

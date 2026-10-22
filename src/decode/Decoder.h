@@ -13,7 +13,8 @@ struct ImageInfo {
     bool animated = false;
     bool truncatedAnimation = false;  // lo marca el scheduler al alcanzar el límite de memoria
     uint8_t orientation = 1;  // EXIF 1–8; se aplica en la vista, nunca a los píxeles
-    bool hdr = false;         // PQ/HLG, mostrado con tone-mapping a SDR
+    bool hdr = false;         // PQ/HLG: tone-mapping a SDR, o en FP16 en una pantalla HDR
+    float peakNits = 0;       // HDR: luminancia máxima del contenido (CLLI o supuesta)
     const wchar_t* format = L"";
 };
 
@@ -21,6 +22,18 @@ enum class FrameResult { Frame, End, Error };
 
 enum class Transfer : uint8_t { Srgb, Pq, Hlg };
 enum class Primaries : uint8_t { Bt709, Bt2020, DisplayP3 };
+
+// Formato de los píxeles en el destino.
+enum class PixelFormat : uint8_t {
+    Bgra8,    // BGRA8 premultiplicado, sRGB
+    // RGBA float de 16 bits premultiplicado, para HDR en pantallas HDR: curva sRGB extendida
+    // (simétrica y sin tope) sobre luz lineal BT.709 en la que 1.0 es el blanco SDR de referencia.
+    Rgba16F,
+};
+
+inline uint32_t BytesPerPixel(PixelFormat format) {
+    return format == PixelFormat::Rgba16F ? 8 : 4;
+}
 
 // Planos YUV que un decodificador entrega tal cual para convertirlos en la GPU
 // (la mitad de bytes que BGRA en 4:2:0 y sin conversión de color en la CPU).
@@ -37,6 +50,7 @@ struct YuvLayout {
     Primaries primaries = Primaries::Bt709;
     float peakNits = 1000;  // PQ: luminancia máxima para el tone-mapping
     bool alphaPremultiplied = false;
+    bool hdrOutput = false;  // lo decide el scheduler: salida Rgba16F sin tone-mapping
 };
 
 // Destino de la decodificación, normalmente las texturas staging mapeadas: BGRA8 premultiplicado,
@@ -50,6 +64,7 @@ struct DecodeTarget {
     // Si `data` vive en una sección de memoria (imágenes teseladas), su handle: el proceso aislado
     // puede escribir en ella directamente, sin copia intermedia.
     void* section = nullptr;
+    PixelFormat format = PixelFormat::Bgra8;  // Rgba16F solo si el decodificador lo admite (supportsHdrOutput)
 };
 
 // Tamaño de un lado decodificado a escala 1/denominator (redondeo hacia arriba, como libjpeg).
@@ -65,6 +80,8 @@ public:
     virtual uint32_t maxScaleDenominator() const { return 1; }
     // true si a esa escala entregará planos YUV (vale para todos los fotogramas) en vez de BGRA8.
     virtual bool yuvLayout(uint32_t /*denominator*/, YuvLayout& /*layout*/) { return false; }
+    // Imagen HDR que puede entregarse en PixelFormat::Rgba16F (tras readInfo y yuvLayout).
+    virtual bool supportsHdrOutput() const { return false; }
     // `denominator` es una potencia de 2 <= maxScaleDenominator(). En animaciones, el primer fotograma.
     virtual bool decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) = 0;
     // Solo si info.animated: el siguiente fotograma (empezando por el primero), ya compuesto

@@ -44,8 +44,10 @@ wil::com_ptr<ID2D1Bitmap1> Upload(GpuDevice& gpu, const StagingFrame& frame) {
             texture = gpu.yuvConverter().convert(gpu.context(), planes, *frame.yuv, frame.width, frame.height);
         }
     }
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
     const auto props = D2D1::BitmapProperties1(
-        D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(kImageFormat, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(desc.Format, D2D1_ALPHA_MODE_PREMULTIPLIED));
     wil::com_ptr<ID2D1Bitmap1> bitmap;
     THROW_IF_FAILED(gpu.dc()->CreateBitmapFromDxgiSurface(texture.query<IDXGISurface>().get(), &props, bitmap.put()));
     return bitmap;
@@ -57,7 +59,8 @@ GpuImage::GpuImage(GpuDevice& gpu, const std::vector<StagingFrame>& frames, cons
     : info_(info), pixelRatio_(float(frames.at(0).width) / float(info.width)) {
     for (const auto& staging : frames) {
         frames_.push_back({{Upload(gpu, staging)}, staging.delayMs});
-        bytes_ += uint64_t(staging.width) * staging.height * 4;
+        format_ = frames_.back().levels[0]->GetPixelFormat().format;
+        bytes_ += uint64_t(staging.width) * staging.height * bytesPerPixel();
     }
     if (frames_.size() == 1)  // las animaciones no llevan mips: ahorra memoria y tiempo de subida
         buildMips(gpu, frames[0].width, frames[0].height);
@@ -85,7 +88,7 @@ void GpuImage::buildMips(GpuDevice& gpu, uint32_t width, uint32_t height) {
     auto& levels = frames_[0].levels;
     auto* dc = gpu.dc();
     const auto levelProps = D2D1::BitmapProperties1(
-        D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(kImageFormat, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(format_, D2D1_ALPHA_MODE_PREMULTIPLIED));
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
     dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);  // el destino está sin inicializar
     auto restore = wil::scope_exit([dc] {
@@ -103,7 +106,7 @@ void GpuImage::buildMips(GpuDevice& gpu, uint32_t width, uint32_t height) {
         dc->DrawBitmap(levels.back().get(), &dest, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
         THROW_IF_FAILED(dc->EndDraw());
         levels.push_back(std::move(level));
-        bytes_ += uint64_t(width) * height * 4;
+        bytes_ += uint64_t(width) * height * bytesPerPixel();
     }
 }
 

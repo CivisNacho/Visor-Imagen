@@ -36,6 +36,8 @@ public:
     uint32_t width() const { return info_.width; }
     uint32_t height() const { return info_.height; }
     uint64_t bytes() const { return bytes_; }
+    // En RGBA float 16 (HDR para una pantalla HDR) en vez de BGRA8.
+    bool hdrPixels() const { return format_ == kHdrImageFormat; }
     size_t frameCount() const { return frames_.size(); }
     uint32_t frameDelay(size_t frame) const { return frames_[frame].delayMs; }
 
@@ -62,7 +64,10 @@ private:
     wil::com_ptr<ID2D1Bitmap1> uploadTile(ID2D1DeviceContext* dc, const TilePyramid::Level& level, uint32_t tx,
                                           uint32_t ty) const;
 
+    uint32_t bytesPerPixel() const { return hdrPixels() ? 8 : 4; }
+
     ImageInfo info_;
+    DXGI_FORMAT format_ = kImageFormat;
     float pixelRatio_ = 1;  // píxeles del nivel 0 por píxel lógico (< 1 en vista previa o vista general)
     uint64_t bytes_ = 0;
     std::vector<Frame> frames_;

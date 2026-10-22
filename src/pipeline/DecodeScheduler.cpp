@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <optional>
+#include <stdexcept>
 
 namespace {
 
@@ -22,28 +23,46 @@ constexpr uint64_t kMaxAnimationBytes = 256ull << 20;
 constexpr uint64_t kTiledFromPixels = 100'000'000;
 constexpr uint64_t kMaxTiledPixels = 1ull << 30;  // 4 GB en RAM
 
+bool Ready(const GpuFuture& gpu) {
+    return gpu.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+}
+
 // Texturas staging de un fotograma (BGRA8 o planos YUV), mapeadas mientras vive el objeto.
+// Si el dispositivo aún no existe (arranque), los planos van primero a RAM y take() los copia.
 class FrameWriter {
 public:
-    FrameWriter(const GpuDevice& gpu, uint32_t width, uint32_t height, const std::optional<YuvLayout>& yuv)
+    FrameWriter(const GpuFuture& gpu, uint32_t width, uint32_t height, const std::optional<YuvLayout>& yuv,
+                PixelFormat format = PixelFormat::Bgra8)
         : gpu_(gpu) {
         frame_.width = width;
         frame_.height = height;
         frame_.yuv = yuv;
+        target_.format = format;
         if (!yuv) {
-            frame_.planes.push_back(gpu.createStaging(width, height));
+            sizes_[0] = {width, height, DxgiFormat(format), BytesPerPixel(format)};
         } else {
-            const DXGI_FORMAT format = yuv->sixteenBit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+            const DXGI_FORMAT plane = yuv->sixteenBit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
             for (int i = 0; i < 4; ++i)
-                frame_.planes.push_back(yuv->planeWidth[i] ? gpu.createStaging(yuv->planeWidth[i], yuv->planeHeight[i], format)
-                                                           : StagingImage{});
+                sizes_[i] = {yuv->planeWidth[i], yuv->planeHeight[i], plane, yuv->sixteenBit ? 2u : 1u};
         }
         uint8_t** pointers[4] = {&target_.data, &target_.planes[0], &target_.planes[1], &target_.planes[2]};
         uint32_t* pitches[4] = {&target_.pitch, &target_.planePitch[0], &target_.planePitch[1], &target_.planePitch[2]};
+        if (!Ready(gpu)) {
+            for (int i = 0; i < 4; ++i) {
+                if (!sizes_[i].width)
+                    continue;
+                *pitches[i] = sizes_[i].width * sizes_[i].bytesPerPixel;
+                // Sin inicializar: el decodificador escribe cada byte.
+                memory_[i].reset(new uint8_t[size_t(*pitches[i]) * sizes_[i].height]);
+                *pointers[i] = memory_[i].get();
+            }
+            return;
+        }
+        createStaging(*gpu.get());
         for (size_t i = 0; i < frame_.planes.size(); ++i) {
             if (!frame_.planes[i].texture)
                 continue;
-            *pointers[i] = static_cast<uint8_t*>(gpu.map(frame_.planes[i], *pitches[i]));
+            *pointers[i] = static_cast<uint8_t*>(gpu.get()->map(frame_.planes[i], *pitches[i]));
             if (!*pointers[i]) {
                 ok_ = false;
                 return;
@@ -55,21 +74,58 @@ public:
 
     bool ok() const { return ok_; }
     const DecodeTarget& target() const { return target_; }
+    // Puede esperar a que exista el dispositivo (solo al arrancar).
     StagingFrame take() {
         unmap();
+        if (memory_[0] || memory_[1]) {
+            const GpuDevice& gpu = *gpu_.get();
+            createStaging(gpu);
+            const uint8_t* sources[4] = {target_.data, target_.planes[0], target_.planes[1], target_.planes[2]};
+            const uint32_t pitches[4] = {target_.pitch, target_.planePitch[0], target_.planePitch[1], target_.planePitch[2]};
+            for (size_t i = 0; i < frame_.planes.size(); ++i) {
+                if (!frame_.planes[i].texture)
+                    continue;
+                uint32_t pitch = 0;
+                auto* dst = static_cast<uint8_t*>(gpu.map(frame_.planes[i], pitch));
+                if (!dst)
+                    throw std::runtime_error("map");
+                const size_t row = size_t(sizes_[i].width) * sizes_[i].bytesPerPixel;
+                for (uint32_t y = 0; y < sizes_[i].height; ++y)
+                    std::memcpy(dst + size_t(y) * pitch, sources[i] + size_t(y) * pitches[i], row);
+                gpu.unmap(frame_.planes[i]);
+                memory_[i].reset();
+            }
+        }
         return std::move(frame_);
     }
 
 private:
+    struct PlaneSize {
+        uint32_t width = 0, height = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        uint32_t bytesPerPixel = 0;
+    };
+
+    void createStaging(const GpuDevice& gpu) {
+        for (const PlaneSize& size : sizes_) {
+            if (frame_.yuv || frame_.planes.empty())
+                frame_.planes.push_back(size.width ? gpu.createStaging(size.width, size.height, size.format) : StagingImage{});
+            if (!frame_.yuv)
+                break;
+        }
+    }
+
     void unmap() {
         for (size_t i = 0; i < mapped_; ++i) {
             if (frame_.planes[i].texture)
-                gpu_.unmap(frame_.planes[i]);
+                gpu_.get()->unmap(frame_.planes[i]);
         }
         mapped_ = 0;
     }
 
-    const GpuDevice& gpu_;
+    const GpuFuture& gpu_;
+    PlaneSize sizes_[4];
+    std::unique_ptr<uint8_t[]> memory_[4];  // RAM provisional (dispositivo aún sin crear)
     StagingFrame frame_;
     DecodeTarget target_{};
     size_t mapped_ = 0;
@@ -77,15 +133,15 @@ private:
 };
 
 // Fotogramas de una animación, cada uno en sus texturas staging.
-void DecodeFrames(const GpuDevice& gpu, IDecoder& decoder, const std::optional<YuvLayout>& yuv, DecodeOutput& out,
-                  const std::stop_token& stop) {
-    const uint64_t frameBytes = uint64_t(out.info.width) * out.info.height * 4;
+void DecodeFrames(const GpuFuture& gpu, IDecoder& decoder, const std::optional<YuvLayout>& yuv, PixelFormat format,
+                  DecodeOutput& out, const std::stop_token& stop) {
+    const uint64_t frameBytes = uint64_t(out.info.width) * out.info.height * BytesPerPixel(format);
     for (;;) {
         if (!out.frames.empty() && uint64_t(out.frames.size() + 1) * frameBytes > kMaxAnimationBytes) {
             out.info.truncatedAnimation = true;
             return;
         }
-        FrameWriter writer(gpu, out.info.width, out.info.height, yuv);
+        FrameWriter writer(gpu, out.info.width, out.info.height, yuv, format);
         if (!writer.ok()) {
             out.error = L"No se pudo mapear la textura.";
             return;
@@ -109,7 +165,7 @@ constexpr uint64_t kMaxThumbnailSourcePixels = 64'000'000;
 
 // Miniatura: decodifica a la menor escala que aún cubre kThumbnailSize (en RAM, no en la textura,
 // porque hay que leerla para reducirla), promedia por áreas a ≤ 256 px y la deja en una staging.
-void MakeThumbnail(const GpuDevice& gpu, IDecoder& decoder, DecodeOutput& out, const std::stop_token& stop) {
+void MakeThumbnail(const GpuFuture& gpuFuture, IDecoder& decoder, DecodeOutput& out, const std::stop_token& stop) {
     uint32_t denominator = 1;
     while (denominator * 2 <= decoder.maxScaleDenominator() && !out.info.animated &&
            ScaledSize(out.info.width, denominator * 2) >= kThumbnailSize &&
@@ -130,6 +186,7 @@ void MakeThumbnail(const GpuDevice& gpu, IDecoder& decoder, DecodeOutput& out, c
         return;
     }
 
+    const GpuDevice& gpu = *gpuFuture.get();  // al arrancar, espera a que exista el dispositivo
     const float fit = std::min(1.0f, float(kThumbnailSize) / float(std::max(sw, sh)));
     const uint32_t tw = std::max(1u, uint32_t(sw * fit + 0.5f)), th = std::max(1u, uint32_t(sh * fit + 0.5f));
     StagingFrame frame;
@@ -165,10 +222,11 @@ void MakeThumbnail(const GpuDevice& gpu, IDecoder& decoder, DecodeOutput& out, c
 }
 
 // Archivo → decodificador → textura staging mapeada. Se ejecuta en un hilo de trabajo.
-DecodeOutput Run(const GpuDevice& gpu, const DecodeJob& job, const std::stop_token& stop) {
+DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, const std::stop_token& stop) {
     DecodeOutput out;
     out.path = job.path;
     out.kind = job.kind;
+    out.hdrMode = hdrOutput;
     const auto start = Clock::now();
     try {
         MappedFile file;
@@ -205,6 +263,11 @@ DecodeOutput Run(const GpuDevice& gpu, const DecodeJob& job, const std::stop_tok
             std::optional<YuvLayout> yuv;
             if (YuvLayout layout; !out.skipped && !huge && decoder->yuvLayout(denominator, layout))
                 yuv = layout;
+            // Pantalla HDR: las imágenes HDR van en float 16, sin tone-mapping (lo hace el compositor final).
+            const bool hdr = hdrOutput && out.info.hdr && !huge && decoder->supportsHdrOutput();
+            const PixelFormat format = hdr ? PixelFormat::Rgba16F : PixelFormat::Bgra8;
+            if (yuv)
+                yuv->hdrOutput = hdr;
             if (out.skipped) {
             } else if (huge && (job.kind == DecodeKind::Preview || out.info.animated)) {
                 out.error = L"Imagen demasiado grande para esta vista.";
@@ -228,9 +291,9 @@ DecodeOutput Run(const GpuDevice& gpu, const DecodeJob& job, const std::stop_tok
                     }
                 }
             } else if (out.info.animated) {
-                DecodeFrames(gpu, *decoder, yuv, out, stop);
+                DecodeFrames(gpu, *decoder, yuv, format, out, stop);
             } else {
-                FrameWriter writer(gpu, width, height, yuv);
+                FrameWriter writer(gpu, width, height, yuv, format);
                 if (writer.ok() && SafeDecode(*decoder, writer.target(), denominator, stop))
                     out.frames.push_back(writer.take());
                 else
@@ -254,8 +317,8 @@ bool Same(const std::wstring& path, DecodeKind kind, const DecodeJob& job) {
 
 }  // namespace
 
-DecodeScheduler::DecodeScheduler(const GpuDevice& gpu, std::function<void()> onResult)
-    : gpu_(gpu), onResult_(std::move(onResult)) {
+DecodeScheduler::DecodeScheduler(GpuFuture gpu, std::function<void()> onResult)
+    : gpu_(std::move(gpu)), onResult_(std::move(onResult)) {
     // Deja núcleos libres para la UI y el driver; más hilos solo compiten por memoria.
     const unsigned count = std::clamp(std::thread::hardware_concurrency(), 4u, 10u) - 2;
     for (unsigned i = 0; i < count; ++i)
@@ -307,7 +370,7 @@ void DecodeScheduler::workerLoop(std::stop_token stop) {
         const std::stop_token jobStop = running->stop.get_token();
 
         lock.unlock();
-        DecodeOutput out = Run(gpu_, job, jobStop);
+        DecodeOutput out = Run(gpu_, job, hdrOutput_, jobStop);
         lock.lock();
 
         running_.erase(running);

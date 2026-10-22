@@ -1,5 +1,6 @@
 #include "decode/ColorManager.h"
 
+#include <DirectXPackedVector.h>
 #include <lcms2.h>
 
 #include <algorithm>
@@ -123,6 +124,16 @@ uint8_t LinearToSrgb8(float value) {
     return table[size_t(std::min(value, 1.0f) * float(table.size() - 1) + 0.5f)];
 }
 
+float EncodeExtendedSrgb(float linear) {
+    const float a = std::abs(linear);
+    const float e = a <= 0.0031308f ? a * 12.92f : 1.055f * std::pow(a, 1 / 2.4f) - 0.055f;
+    return linear < 0 ? -e : e;
+}
+
+uint16_t FloatToHalf(float value) {
+    return DirectX::PackedVector::XMConvertFloatToHalf(value);
+}
+
 float ToneMapHdr(float m, float peakWhite) {
     constexpr float knee = 0.75f;
     if (m <= knee)
@@ -160,6 +171,18 @@ HdrToSdr::HdrToSdr(Transfer transfer, Primaries primaries, float peakNits)
 }
 
 void HdrToSdr::convert(float r, float g, float b, uint8_t* bgr) const {
+    float lin[3];
+    linear(r, g, b, lin);
+    if (const float m = std::max({lin[0], lin[1], lin[2]}); m > 0 && transfer_ != Transfer::Srgb) {
+        const float k = ToneMapHdr(m, peakWhite_) / m;
+        lin[0] *= k, lin[1] *= k, lin[2] *= k;
+    }
+    bgr[0] = LinearToSrgb8(lin[2]);
+    bgr[1] = LinearToSrgb8(lin[1]);
+    bgr[2] = LinearToSrgb8(lin[0]);
+}
+
+void HdrToSdr::linear(float r, float g, float b, float* lin) const {
     const auto lookup = [&](float v) { return eotf_[size_t(std::clamp(v, 0.0f, 1.0f) * 4095.0f + 0.5f)]; };
     float c[3] = {lookup(r), lookup(g), lookup(b)};
     if (transfer_ == Transfer::Hlg) {
@@ -168,16 +191,8 @@ void HdrToSdr::convert(float r, float g, float b, uint8_t* bgr) const {
         const float k = std::pow(std::max(ys, 1e-6f), 0.2f) * (1000.0f / kSdrWhiteNits);
         c[0] *= k, c[1] *= k, c[2] *= k;
     }
-    float lin[3];
     for (int row = 0; row < 3; ++row)
         lin[row] = std::max(0.0f, gamut_[row][0] * c[0] + gamut_[row][1] * c[1] + gamut_[row][2] * c[2]);
-    if (const float m = std::max({lin[0], lin[1], lin[2]}); m > 0 && transfer_ != Transfer::Srgb) {
-        const float k = ToneMapHdr(m, peakWhite_) / m;
-        lin[0] *= k, lin[1] *= k, lin[2] *= k;
-    }
-    bgr[0] = LinearToSrgb8(lin[2]);
-    bgr[1] = LinearToSrgb8(lin[1]);
-    bgr[2] = LinearToSrgb8(lin[0]);
 }
 
 void PremultiplyBgra(uint8_t* p, uint32_t width) {
@@ -189,4 +204,39 @@ void PremultiplyBgra(uint8_t* p, uint32_t width) {
         p[1] = uint8_t((p[1] * a + 127) / 255);
         p[2] = uint8_t((p[2] * a + 127) / 255);
     }
+}
+
+std::vector<uint16_t> BuildDisplayLut(std::span<const uint8_t> icc, uint32_t size) {
+    std::vector<uint16_t> lut;
+    if (icc.empty() || size < 2)
+        return lut;
+    const Profile display(cmsOpenProfileFromMem(icc.data(), cmsUInt32Number(icc.size())));
+    if (!display || cmsGetColorSpace(display.get()) != cmsSigRgbData || IsSrgb(display.get()))
+        return lut;
+    const Profile srgb(cmsCreate_sRGBProfile());
+    // Colorimétrico relativo: el blanco de la pantalla es el blanco; los colores dentro de su gama, exactos.
+    cmsHTRANSFORM transform =
+        cmsCreateTransform(srgb.get(), TYPE_RGB_16, display.get(), TYPE_RGB_16, INTENT_RELATIVE_COLORIMETRIC, 0);
+    if (!transform)
+        return lut;
+    const size_t count = size_t(size) * size * size;
+    std::vector<uint16_t> grid(count * 3);
+    for (uint32_t b = 0, i = 0; b < size; ++b)
+        for (uint32_t g = 0; g < size; ++g)
+            for (uint32_t r = 0; r < size; ++r, ++i) {
+                grid[i * 3 + 0] = uint16_t(r * 65535 / (size - 1));
+                grid[i * 3 + 1] = uint16_t(g * 65535 / (size - 1));
+                grid[i * 3 + 2] = uint16_t(b * 65535 / (size - 1));
+            }
+    std::vector<uint16_t> mapped(count * 3);
+    cmsDoTransform(transform, grid.data(), mapped.data(), cmsUInt32Number(count));
+    cmsDeleteTransform(transform);
+    lut.resize(count * 4);
+    for (size_t i = 0; i < count; ++i) {
+        lut[i * 4 + 0] = mapped[i * 3 + 0];
+        lut[i * 4 + 1] = mapped[i * 3 + 1];
+        lut[i * 4 + 2] = mapped[i * 3 + 2];
+        lut[i * 4 + 3] = 65535;
+    }
+    return lut;
 }

@@ -6,7 +6,7 @@
 #include <wil/com.h>
 
 // Pase D3D11 que convierte planos YUV (8–16 bits) en una textura BGRA8 premultiplicada,
-// con tone-mapping HDR → SDR y conversión de gama. Usa el estado propio del contexto
+// con tone-mapping HDR → SDR y conversión de gama (o RGBA float 16 sin tone-mapping, layout.hdrOutput). Usa el estado propio del contexto
 // inmediato: Direct2D guarda y restaura el suyo por separado.
 class YuvConverter {
 public:

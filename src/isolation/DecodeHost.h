@@ -72,10 +72,12 @@ public:
     bool readInfo(ImageInfo& info) override;
     uint32_t maxScaleDenominator() const override { return maxDenominator_; }
     bool decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) override;
+    bool supportsHdrOutput() const override { return hdrOutput_; }
 
 private:
     HANDLE file_;
     std::unique_ptr<HostProcess> host_;
     uint32_t maxDenominator_;
     uint32_t width_ = 0, height_ = 0;
+    bool hdrOutput_ = false;
 };
