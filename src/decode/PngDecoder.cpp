@@ -1,38 +1,61 @@
 #include "decode/PngDecoder.h"
 
+#include "decode/ColorManager.h"
+#include "decode/Exif.h"
+
 #include <spng.h>
 
+#include <algorithm>
 #include <new>
-#include <vector>
 
 namespace {
 
-// RGBA8 → BGRA8 premultiplicado, in situ en un buffer cacheable.
-void ToBgraPremultiplied(uint8_t* p, uint32_t width) {
-    for (uint32_t x = 0; x < width; ++x, p += 4) {
-        uint32_t r = p[0], g = p[1], b = p[2];
-        const uint32_t a = p[3];
-        if (a != 255) {
-            r = (r * a + 127) / 255;
-            g = (g * a + 127) / 255;
-            b = (b * a + 127) / 255;
+uint32_t ReadBe32(const uint8_t* p) {
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+}
+
+void WriteBe32(std::vector<uint8_t>& out, uint32_t v) {
+    out.insert(out.end(), {uint8_t(v >> 24), uint8_t(v >> 16), uint8_t(v >> 8), uint8_t(v)});
+}
+
+// Chunk con CRC a cero: el contexto se crea con SPNG_CRC_USE, que no lo comprueba.
+void WriteChunk(std::vector<uint8_t>& out, const char* type, std::span<const uint8_t> data) {
+    WriteBe32(out, uint32_t(data.size()));
+    out.insert(out.end(), type, type + 4);
+    out.insert(out.end(), data.begin(), data.end());
+    WriteBe32(out, 0);
+}
+
+spng_ctx* NewContext(std::span<const uint8_t> bytes) {
+    spng_ctx* ctx = spng_ctx_new(0);
+    if (!ctx)
+        throw std::bad_alloc();
+    // Tolerante con CRC incorrectos, como la mayoría de visores; límites para chunks maliciosos.
+    spng_set_crc_action(ctx, SPNG_CRC_USE, SPNG_CRC_USE);
+    spng_set_chunk_limits(ctx, size_t(64) << 20, size_t(256) << 20);
+    spng_set_png_buffer(ctx, bytes.data(), bytes.size());
+    return ctx;
+}
+
+// RGBA8 → BGRA8 premultiplicado (con conversión de color si hay perfil), en memoria cacheable.
+void ToPremultipliedBgra(const uint8_t* src, uint8_t* dst, uint32_t width, const ColorTransform* transform) {
+    if (transform) {
+        transform->apply(src, width * 4, dst, width * 4, width, 1);
+    } else {
+        for (uint32_t x = 0; x < width; ++x, src += 4, dst += 4) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
         }
-        p[0] = uint8_t(b);
-        p[1] = uint8_t(g);
-        p[2] = uint8_t(r);
+        dst -= size_t(width) * 4;
     }
+    PremultiplyBgra(dst, width);
 }
 
 }  // namespace
 
-PngDecoder::PngDecoder(std::span<const uint8_t> bytes) : ctx_(spng_ctx_new(0)) {
-    if (!ctx_)
-        throw std::bad_alloc();
-    // Tolerante con CRC incorrectos, como la mayoría de visores; límites para chunks maliciosos.
-    spng_set_crc_action(ctx_, SPNG_CRC_USE, SPNG_CRC_USE);
-    spng_set_chunk_limits(ctx_, size_t(64) << 20, size_t(256) << 20);
-    spng_set_png_buffer(ctx_, bytes.data(), bytes.size());
-}
+PngDecoder::PngDecoder(std::span<const uint8_t> bytes) : bytes_(bytes), ctx_(NewContext(bytes)) {}
 
 PngDecoder::~PngDecoder() {
     spng_ctx_free(ctx_);
@@ -47,8 +70,78 @@ bool PngDecoder::readInfo(ImageInfo& info) {
     info.height = ihdr.height;
     info.hasAlpha = ihdr.color_type == SPNG_COLOR_TYPE_GRAYSCALE_ALPHA ||
                     ihdr.color_type == SPNG_COLOR_TYPE_TRUECOLOR_ALPHA || spng_get_trns(ctx_, &trns) == 0;
-    info.format = L"PNG";
+
+    spng_exif exif{};
+    if (spng_get_exif(ctx_, &exif) == 0)
+        info.orientation = ExifOrientationWithHeader({reinterpret_cast<const uint8_t*>(exif.data), exif.length});
+    spng_iccp iccp{};
+    if (spng_get_iccp(ctx_, &iccp) == 0)
+        transform_ = ColorTransform::Create({reinterpret_cast<const uint8_t*>(iccp.profile), iccp.profile_len},
+                                            ColorInput::Rgba8);
+
+    canvasWidth_ = ihdr.width;
+    canvasHeight_ = ihdr.height;
+    parseAnimation();
+    info.animated = frames_.size() > 1;
+    info.hasAlpha = info.hasAlpha || info.animated;
+    info.format = info.animated ? L"APNG" : L"PNG";
     return true;
+}
+
+// Separa los fotogramas APNG. Ante cualquier incoherencia se queda en imagen estática.
+void PngDecoder::parseAnimation() {
+    const auto b = bytes_;
+    bool animated = false;
+    bool seenIdat = false;
+    Frame* current = nullptr;
+    std::vector<Frame> frames;
+    for (size_t pos = 8; pos + 12 <= b.size();) {
+        const uint32_t length = ReadBe32(&b[pos]);
+        if (length > b.size() - pos - 12)
+            break;
+        const auto type = b.subspan(pos + 4, 4);
+        const auto data = b.subspan(pos + 8, length);
+        const auto chunk = b.subspan(pos, size_t(length) + 12);
+        const auto is = [&](const char* t) { return std::memcmp(type.data(), t, 4) == 0; };
+        pos += size_t(length) + 12;
+
+        if (is("IHDR") && length == 13) {
+            ihdr_ = data;
+        } else if ((is("PLTE") || is("tRNS")) && !seenIdat) {
+            paletteChunks_.push_back(chunk);
+        } else if (is("acTL") && length == 8 && !seenIdat) {
+            animated = ReadBe32(&data[0]) > 1;
+        } else if (is("fcTL") && length == 26 && animated) {
+            Frame frame{};
+            frame.width = ReadBe32(&data[4]);
+            frame.height = ReadBe32(&data[8]);
+            frame.x = ReadBe32(&data[12]);
+            frame.y = ReadBe32(&data[16]);
+            const uint32_t num = (uint32_t(data[20]) << 8) | data[21];
+            const uint32_t den = (uint32_t(data[22]) << 8) | data[23];
+            frame.delayMs = NormalizeFrameDelay(num * 1000 / (den ? den : 100));
+            frame.dispose = data[24];
+            frame.blend = data[25];
+            if (frame.width == 0 || frame.height == 0 || frame.x > canvasWidth_ || frame.y > canvasHeight_ ||
+                frame.width > canvasWidth_ - frame.x || frame.height > canvasHeight_ - frame.y || frame.dispose > 2 ||
+                frame.blend > 1)
+                return;
+            frames.push_back(std::move(frame));
+            current = &frames.back();
+        } else if (is("IDAT")) {
+            seenIdat = true;
+            // La imagen por defecto forma parte de la animación solo si su fcTL va antes de IDAT.
+            if (current && frames.size() == 1)
+                current->data.push_back(data);
+        } else if (is("fdAT") && current && length > 4) {
+            current->data.push_back(data.subspan(4));
+        } else if (is("IEND")) {
+            break;
+        }
+    }
+    std::erase_if(frames, [](const Frame& f) { return f.data.empty(); });
+    if (animated && frames.size() > 1 && ihdr_.size() == 13)
+        frames_ = std::move(frames);
 }
 
 bool PngDecoder::decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) {
@@ -61,10 +154,15 @@ bool PngDecoder::decode(const DecodeTarget& target, uint32_t denominator, const 
         return false;
 
     const size_t rowBytes = size_t(ihdr.width) * 4;
-    // Entrelazado: cada pasada reescribe filas, así que se compone en RAM y se copia al final.
-    // Sin entrelazar: un único buffer de fila, convertido y copiado de una vez a la textura.
+    // Entrelazado: cada pasada reescribe filas, así que se compone en RAM y se convierte al final.
+    // Sin entrelazar: un buffer de fila, convertido y copiado de una vez a la textura.
     const bool interlaced = ihdr.interlace_method != SPNG_INTERLACE_NONE;
     std::vector<uint8_t> rows(interlaced ? rowBytes * ihdr.height : rowBytes);
+    std::vector<uint8_t> bgra(rowBytes);
+    const auto store = [&](const uint8_t* rgba, uint32_t y) {
+        ToPremultipliedBgra(rgba, bgra.data(), ihdr.width, transform_.get());
+        std::memcpy(target.data + size_t(y) * target.pitch, bgra.data(), rowBytes);
+    };
 
     uint32_t rowsDone = 0;
     int err = 0;
@@ -78,8 +176,7 @@ bool PngDecoder::decode(const DecodeTarget& target, uint32_t denominator, const 
         uint8_t* row = interlaced ? rows.data() + size_t(rowInfo.row_num) * rowBytes : rows.data();
         err = spng_decode_row(ctx_, row, rowBytes);
         if (!interlaced && (err == 0 || err == SPNG_EOI)) {
-            ToBgraPremultiplied(row, ihdr.width);
-            std::memcpy(target.data + size_t(rowInfo.row_num) * target.pitch, row, rowBytes);
+            store(row, rowInfo.row_num);
             ++rowsDone;
         }
     } while (err == 0);
@@ -87,11 +184,8 @@ bool PngDecoder::decode(const DecodeTarget& target, uint32_t denominator, const 
     if (interlaced) {
         if (err != SPNG_EOI)
             return false;
-        for (uint32_t y = 0; y < ihdr.height; ++y) {
-            uint8_t* row = rows.data() + size_t(y) * rowBytes;
-            ToBgraPremultiplied(row, ihdr.width);
-            std::memcpy(target.data + size_t(y) * target.pitch, row, rowBytes);
-        }
+        for (uint32_t y = 0; y < ihdr.height; ++y)
+            store(rows.data() + size_t(y) * rowBytes, y);
         return true;
     }
 
@@ -103,4 +197,79 @@ bool PngDecoder::decode(const DecodeTarget& target, uint32_t denominator, const 
     for (uint32_t y = rowsDone; y < ihdr.height; ++y)
         std::memset(target.data + size_t(y) * target.pitch, 0, rowBytes);
     return true;
+}
+
+// Reconstruye un PNG con el contenido del fotograma y lo decodifica a BGRA premultiplicado.
+bool PngDecoder::decodeFrame(const Frame& frame, std::vector<uint8_t>& bgra) const {
+    std::vector<uint8_t> png = {137, 80, 78, 71, 13, 10, 26, 10};
+    uint8_t ihdr[13];
+    std::memcpy(ihdr, ihdr_.data(), 13);
+    for (int i = 0; i < 4; ++i) {
+        ihdr[i] = uint8_t(frame.width >> (24 - 8 * i));
+        ihdr[4 + i] = uint8_t(frame.height >> (24 - 8 * i));
+    }
+    WriteChunk(png, "IHDR", ihdr);
+    for (const auto& chunk : paletteChunks_)
+        png.insert(png.end(), chunk.begin(), chunk.end());
+    for (const auto& data : frame.data)
+        WriteChunk(png, "IDAT", data);
+    WriteChunk(png, "IEND", {});
+
+    spng_ctx* ctx = NewContext(png);
+    const auto freeContext = std::unique_ptr<spng_ctx, decltype(&spng_ctx_free)>(ctx, spng_ctx_free);
+    std::vector<uint8_t> rgba(size_t(frame.width) * frame.height * 4);
+    if (spng_decode_image(ctx, rgba.data(), rgba.size(), SPNG_FMT_RGBA8, SPNG_DECODE_TRNS) != 0)
+        return false;
+    bgra.resize(rgba.size());
+    const size_t rowBytes = size_t(frame.width) * 4;
+    for (uint32_t y = 0; y < frame.height; ++y)
+        ToPremultipliedBgra(rgba.data() + y * rowBytes, bgra.data() + y * rowBytes, frame.width, transform_.get());
+    return true;
+}
+
+FrameResult PngDecoder::decodeNextFrame(const DecodeTarget& target, uint32_t& delayMs, const std::stop_token& stop) {
+    if (nextFrame_ >= frames_.size())
+        return FrameResult::End;
+    if (stop.stop_requested())
+        return FrameResult::Error;
+    const size_t canvasRow = size_t(canvasWidth_) * 4;
+    if (canvas_.empty())
+        canvas_.assign(canvasRow * canvasHeight_, 0);
+
+    // Dispose del fotograma anterior antes de dibujar el actual.
+    if (nextFrame_ > 0) {
+        const Frame& prev = frames_[nextFrame_ - 1];
+        for (uint32_t y = 0; y < prev.height; ++y) {
+            uint8_t* row = canvas_.data() + (prev.y + y) * canvasRow + size_t(prev.x) * 4;
+            if (prev.dispose == 1 || (prev.dispose == 2 && previous_.empty()))
+                std::memset(row, 0, size_t(prev.width) * 4);
+            else if (prev.dispose == 2)
+                std::memcpy(row, previous_.data() + (prev.y + y) * canvasRow + size_t(prev.x) * 4, size_t(prev.width) * 4);
+        }
+    }
+
+    const Frame& frame = frames_[nextFrame_++];
+    if (frame.dispose == 2)
+        previous_ = canvas_;
+    std::vector<uint8_t> pixels;
+    if (!decodeFrame(frame, pixels))
+        return nextFrame_ == 1 ? FrameResult::Error : FrameResult::End;
+
+    for (uint32_t y = 0; y < frame.height; ++y) {
+        const uint8_t* src = pixels.data() + size_t(y) * frame.width * 4;
+        uint8_t* dst = canvas_.data() + (frame.y + y) * canvasRow + size_t(frame.x) * 4;
+        if (frame.blend == 0) {
+            std::memcpy(dst, src, size_t(frame.width) * 4);
+            continue;
+        }
+        for (uint32_t x = 0; x < frame.width * 4; x += 4) {  // OVER en premultiplicado
+            const uint32_t inverse = 255 - src[x + 3];
+            for (int c = 0; c < 4; ++c)
+                dst[x + c] = uint8_t(src[x + c] + (dst[x + c] * inverse + 127) / 255);
+        }
+    }
+    for (uint32_t y = 0; y < canvasHeight_; ++y)
+        std::memcpy(target.data + size_t(y) * target.pitch, canvas_.data() + y * canvasRow, canvasRow);
+    delayMs = frame.delayMs;
+    return FrameResult::Frame;
 }

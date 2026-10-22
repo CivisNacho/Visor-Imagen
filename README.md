@@ -21,6 +21,10 @@ Salida: `build/x64/Release/Visor.exe`.
 
 `Visor.exe [archivo]`, arrastrar y soltar, o Ctrl+O.
 
+Formatos: JPEG (incl. CMYK), PNG, APNG, GIF, WebP (estático y animado), y vía WIC TIFF, BMP, ICO,
+JPEG XR y DDS. Se respeta la orientación EXIF (JPEG, PNG, WebP, WIC) y los perfiles ICC embebidos
+se convierten a sRGB con Little CMS (las imágenes sRGB van por el camino rápido, sin conversión).
+
 Al abrir un archivo se lista su carpeta (orden natural, como el Explorador) y se vigilan los cambios.
 Las imágenes vecinas (±2) se precargan en VRAM: pasar a la siguiente cuesta un frame.
 
@@ -45,3 +49,6 @@ termina el prefetch, el paso a la siguiente imagen. Escribe los tiempos en stdou
 ```bash
 cmd /c "build\x64\Release\Visor.exe --bench imagen.jpg | more"
 ```
+
+`Visor.exe --dump salida.png <archivo>` dibuja la imagen fuera de pantalla (sin ventana visible ni
+robar el foco), guarda el frame como PNG y sale. Sirve para pruebas de regresión visual.

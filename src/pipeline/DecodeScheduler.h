@@ -25,8 +25,8 @@ struct DecodeJob {
 struct DecodeOutput {
     std::wstring path;
     DecodeKind kind = DecodeKind::Full;
-    ImageInfo info;        // dimensiones originales
-    StagingImage staging;  // en una Preview es más pequeña que info
+    ImageInfo info;                     // dimensiones originales
+    std::vector<StagingFrame> frames;   // uno si es estática; en una Preview, más pequeño que info
     std::wstring error;
     bool skipped = false;  // Preview innecesaria: el formato no escala o la imagen ya cabe en pantalla
     double ms = 0;

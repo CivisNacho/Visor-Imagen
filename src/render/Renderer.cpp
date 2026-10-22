@@ -3,6 +3,8 @@
 #include "render/GpuImage.h"
 
 #include <dxgi1_3.h>
+#include <wincodec.h>
+#include <wil/resource.h>
 #include <wil/result.h>
 
 #include <algorithm>
@@ -118,26 +120,7 @@ bool Renderer::render(const Scene& scene) {
     auto* dc = gpu_.dc();
     dc->SetTarget(target_.get());
     dc->BeginDraw();
-    dc->SetTransform(D2D1::Matrix3x2F::Identity());
-    dc->Clear(scene.background);
-
-    if (scene.image) {
-        // Reducción: cúbica de alta calidad sobre el mip más cercano (residuo <= 2x).
-        // Ampliación: cúbica hasta 400 %, luego píxeles nítidos.
-        const D2D1_INTERPOLATION_MODE mode = scene.zoom < 1.0f    ? D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
-                                             : scene.zoom < 4.0f ? D2D1_INTERPOLATION_MODE_CUBIC
-                                                                 : D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
-        const auto dest = D2D1::RectF(0.0f, 0.0f, float(scene.image->width()), float(scene.image->height()));
-        dc->SetTransform(scene.transform);
-        dc->DrawBitmap(scene.image->levelFor(scene.zoom), &dest, 1.0f, mode, nullptr, nullptr);
-    }
-
-    if (!scene.message.empty()) {
-        dc->SetTransform(D2D1::Matrix3x2F::Identity());
-        dc->DrawText(scene.message.data(), UINT32(scene.message.size()), textFormat_.get(),
-                     D2D1::RectF(0.0f, 0.0f, float(width_), float(height_)), textBrush_.get());
-    }
-
+    draw(scene);
     if (FAILED(dc->EndDraw()))
         return false;
     const auto presentStart = Clock::now();
@@ -150,4 +133,64 @@ bool Renderer::render(const Scene& scene) {
     lastDrawMs = std::chrono::duration<double, std::milli>(presentStart - drawStart).count();
     lastPresentMs = std::chrono::duration<double, std::milli>(Clock::now() - presentStart).count();
     return hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET;
+}
+
+bool Renderer::renderToFile(const Scene& scene, const std::wstring& path) {
+    auto* dc = gpu_.dc();
+    const auto format = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    const auto size = D2D1::SizeU(width_, height_);
+    wil::com_ptr<ID2D1Bitmap1> target, readback;
+    const auto targetProps = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, format);
+    const auto readProps = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, format);
+    if (FAILED(dc->CreateBitmap(size, nullptr, 0, &targetProps, target.put())) ||
+        FAILED(dc->CreateBitmap(size, nullptr, 0, &readProps, readback.put())))
+        return false;
+    dc->SetTarget(target.get());
+    dc->BeginDraw();
+    draw(scene);
+    const HRESULT drawn = dc->EndDraw();
+    dc->SetTarget(nullptr);
+    if (FAILED(drawn) || FAILED(readback->CopyFromBitmap(nullptr, target.get(), nullptr)))
+        return false;
+
+    D2D1_MAPPED_RECT mapped{};
+    if (FAILED(readback->Map(D2D1_MAP_OPTIONS_READ, &mapped)))
+        return false;
+    auto unmap = wil::scope_exit([&] { readback->Unmap(); });
+    auto factory = wil::CoCreateInstanceNoThrow<IWICImagingFactory>(CLSID_WICImagingFactory);
+    wil::com_ptr<IWICStream> stream;
+    wil::com_ptr<IWICBitmapEncoder> encoder;
+    wil::com_ptr<IWICBitmapFrameEncode> frame;
+    WICPixelFormatGUID pixelFormat = GUID_WICPixelFormat32bppPBGRA;
+    return factory && SUCCEEDED(factory->CreateStream(stream.put())) &&
+           SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
+           SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.put())) &&
+           SUCCEEDED(encoder->Initialize(stream.get(), WICBitmapEncoderNoCache)) &&
+           SUCCEEDED(encoder->CreateNewFrame(frame.put(), nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) &&
+           SUCCEEDED(frame->SetSize(width_, height_)) && SUCCEEDED(frame->SetPixelFormat(&pixelFormat)) &&
+           SUCCEEDED(frame->WritePixels(height_, mapped.pitch, mapped.pitch * height_, mapped.bits)) &&
+           SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
+}
+
+void Renderer::draw(const Scene& scene) {
+    auto* dc = gpu_.dc();
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    dc->Clear(scene.background);
+
+    if (scene.image) {
+        // Reducción: cúbica de alta calidad sobre el mip más cercano (residuo <= 2x).
+        // Ampliación: cúbica hasta 400 %, luego píxeles nítidos.
+        const D2D1_INTERPOLATION_MODE mode = scene.zoom < 1.0f    ? D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+                                             : scene.zoom < 4.0f ? D2D1_INTERPOLATION_MODE_CUBIC
+                                                                 : D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+        const auto dest = D2D1::RectF(0.0f, 0.0f, float(scene.image->width()), float(scene.image->height()));
+        dc->SetTransform(scene.transform);
+        dc->DrawBitmap(scene.image->levelFor(scene.zoom, scene.frame), &dest, 1.0f, mode, nullptr, nullptr);
+    }
+
+    if (!scene.message.empty()) {
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        dc->DrawText(scene.message.data(), UINT32(scene.message.size()), textFormat_.get(),
+                     D2D1::RectF(0.0f, 0.0f, float(width_), float(height_)), textBrush_.get());
+    }
 }

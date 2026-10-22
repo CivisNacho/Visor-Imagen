@@ -34,6 +34,8 @@ private:
     void onDecoded();
     void onFolderChanged();
     void render();
+    Scene makeScene() const;
+    void syncAnimation();
     D2D1_COLOR_F background() const;
     void viewChanged();
     void updateTitle();
@@ -50,6 +52,7 @@ private:
     std::shared_ptr<GpuImage> displayed_;                  // imagen en pantalla (puede ser la anterior)
     std::wstring displayedPath_;
     bool displayedIsPreview_ = false;
+    size_t frame_ = 0;                                     // fotograma en pantalla (animaciones)
     std::wstring viewPath_;                                // imagen para la que se ajustó view_
     std::unordered_map<std::wstring, std::wstring> errors_;  // ruta → error, para no reintentar
     std::unordered_set<std::wstring> noPreview_;              // vista previa innecesaria o fallida
@@ -61,6 +64,7 @@ private:
     int deviceResets_ = 0;
 
     bool bench_ = false;
+    std::wstring dumpPath_;
     int benchPhase_ = 0;
     double benchPreviewMs_ = -1;
     double benchFullMs_ = -1;

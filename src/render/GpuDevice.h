@@ -19,6 +19,11 @@ struct StagingImage {
     uint32_t height = 0;
 };
 
+struct StagingFrame {
+    StagingImage image;
+    uint32_t delayMs = 0;  // 0 en imágenes estáticas
+};
+
 // Exclusión mutua sobre el contexto inmediato D3D11, compartida con Direct2D.
 class GpuLock {
 public:

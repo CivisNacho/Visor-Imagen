@@ -7,7 +7,8 @@
 // Zoom, paneo y rotación de la vista. La rotación nunca modifica la imagen ni el archivo.
 class ViewState {
 public:
-    void setImage(uint32_t width, uint32_t height);
+    // Tamaño almacenado y orientación EXIF (1–8), que se aplica antes de la rotación del usuario.
+    void setImage(uint32_t width, uint32_t height, uint8_t orientation = 1);
     void setViewport(float width, float height);
 
     void fit();
@@ -28,7 +29,9 @@ private:
     float fitZoom() const;
     void clampPan();
 
-    float iw_ = 0, ih_ = 0;
+    float rawWidth_ = 0, rawHeight_ = 0;  // tal como está almacenada
+    uint8_t orientation_ = 1;
+    float iw_ = 0, ih_ = 0;               // ya orientada
     float vw_ = 0, vh_ = 0;
     float zoom_ = 1.0f;
     D2D1_POINT_2F pan_{};  // desplazamiento del centro de la imagen respecto al centro de la vista

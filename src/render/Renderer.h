@@ -4,12 +4,14 @@
 
 #include <wil/resource.h>
 
+#include <string>
 #include <string_view>
 
 class GpuImage;
 
 struct Scene {
     const GpuImage* image = nullptr;
+    size_t frame = 0;
     D2D1_MATRIX_3X2_F transform = D2D1::Matrix3x2F::Identity();
     float zoom = 1.0f;
     D2D1_COLOR_F background{};
@@ -29,6 +31,8 @@ public:
     // Compila por adelantado los shaders de D2D del primer frame y presenta el fondo.
     // Se llama mientras el primer archivo se decodifica, con el hilo de UI ocioso.
     void warmUp(D2D1_COLOR_F background);
+    // Dibuja la escena fuera de pantalla y la guarda como PNG (modo --bench --dump, para pruebas).
+    bool renderToFile(const Scene& scene, const std::wstring& path);
 
     // Tiempos del último frame (modo --bench).
     double lastWaitMs = 0;
@@ -37,6 +41,7 @@ public:
 
 private:
     void createTarget();
+    void draw(const Scene& scene);  // entre BeginDraw y EndDraw
 
     GpuDevice& gpu_;
     UINT width_;

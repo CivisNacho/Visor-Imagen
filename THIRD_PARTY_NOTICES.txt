@@ -3,8 +3,11 @@ Visor usa las siguientes librerías de terceros:
 libjpeg-turbo   IJG License + Modified BSD + zlib    https://libjpeg-turbo.org
 libspng         BSD 2-Clause                          https://libspng.org
 zlib            zlib License                          https://zlib.net
+libwebp         BSD 3-Clause                          https://chromium.googlesource.com/webm/libwebp
+giflib          MIT                                   https://giflib.sourceforge.net
+Little CMS      MIT                                   https://www.littlecms.com
 WIL             MIT                                   https://github.com/microsoft/wil
 
 Previstas en fases posteriores:
-libwebp (BSD-3), giflib (MIT), libavif (BSD-2), dav1d (BSD-2), libjxl (BSD-3),
-Little CMS (MIT), libheif (LGPL-3.0, enlazada como DLL), libde265 (LGPL-3.0, enlazada como DLL).
+libavif (BSD-2), dav1d (BSD-2), libjxl (BSD-3),
+libheif (LGPL-3.0, enlazada como DLL), libde265 (LGPL-3.0, enlazada como DLL).

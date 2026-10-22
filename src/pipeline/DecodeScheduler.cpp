@@ -2,6 +2,7 @@
 
 #include "pipeline/MappedFile.h"
 
+#include <wil/com.h>
 #include <wil/resource.h>
 
 #include <algorithm>
@@ -10,6 +11,40 @@
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+// Límite de memoria de una animación: el resto de fotogramas se descarta y se repiten los primeros.
+constexpr uint64_t kMaxAnimationBytes = 256ull << 20;
+
+// Fotogramas de una animación, cada uno en su textura staging.
+void DecodeFrames(const GpuDevice& gpu, IDecoder& decoder, DecodeOutput& out, const std::stop_token& stop) {
+    const uint64_t frameBytes = uint64_t(out.info.width) * out.info.height * 4;
+    for (;;) {
+        if (!out.frames.empty() && uint64_t(out.frames.size() + 1) * frameBytes > kMaxAnimationBytes) {
+            out.info.truncatedAnimation = true;
+            return;
+        }
+        StagingFrame frame{gpu.createStaging(out.info.width, out.info.height)};
+        uint32_t pitch = 0;
+        auto* data = static_cast<uint8_t*>(gpu.map(frame.image, pitch));
+        if (!data) {
+            out.error = L"No se pudo mapear la textura.";
+            return;
+        }
+        FrameResult result;
+        {
+            auto unmap = wil::scope_exit([&] { gpu.unmap(frame.image); });
+            result = SafeDecodeNextFrame(decoder, {data, pitch}, frame.delayMs, stop);
+        }
+        if (result != FrameResult::Frame) {
+            if (out.frames.empty())
+                out.error = L"No se pudo decodificar la imagen.";
+            return;
+        }
+        out.frames.push_back(std::move(frame));
+        if (stop.stop_requested())
+            return;
+    }
+}
 
 // Archivo → decodificador → textura staging mapeada. Se ejecuta en un hilo de trabajo.
 DecodeOutput Run(const GpuDevice& gpu, const DecodeJob& job, const std::stop_token& stop) {
@@ -28,7 +63,9 @@ DecodeOutput Run(const GpuDevice& gpu, const DecodeJob& job, const std::stop_tok
             out.error = L"El archivo está dañado o usa una variante no soportada.";
         } else {
             uint32_t denominator = 1;
-            if (job.kind == DecodeKind::Preview) {
+            if (job.kind == DecodeKind::Preview && out.info.animated) {
+                out.skipped = true;
+            } else if (job.kind == DecodeKind::Preview) {
                 // La escala más pequeña que todavía cubre el viewport.
                 const uint32_t maxDenominator = decoder->maxScaleDenominator();
                 while (denominator * 2 <= maxDenominator &&
@@ -44,25 +81,28 @@ DecodeOutput Run(const GpuDevice& gpu, const DecodeJob& job, const std::stop_tok
             if (out.skipped) {
             } else if (width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
                 out.error = L"Imagen mayor de 16384 px: requiere teselado (fase 6).";
+            } else if (out.info.animated) {
+                DecodeFrames(gpu, *decoder, out, stop);
             } else {
-                out.staging = gpu.createStaging(width, height);
+                StagingFrame frame{gpu.createStaging(width, height)};
                 uint32_t pitch = 0;
-                auto* data = static_cast<uint8_t*>(gpu.map(out.staging, pitch));
+                auto* data = static_cast<uint8_t*>(gpu.map(frame.image, pitch));
                 bool ok = false;
                 if (data) {
-                    auto unmap = wil::scope_exit([&] { gpu.unmap(out.staging); });
+                    auto unmap = wil::scope_exit([&] { gpu.unmap(frame.image); });
                     ok = SafeDecode(*decoder, {data, pitch}, denominator, stop);
                 }
-                if (!ok) {
-                    out.staging = {};
+                if (ok)
+                    out.frames.push_back(std::move(frame));
+                else
                     out.error = L"No se pudo decodificar la imagen.";
-                }
             }
         }
     } catch (...) {
-        out.staging = {};
         out.error = L"Error interno al cargar la imagen.";
     }
+    if (!out.error.empty())
+        out.frames.clear();
     out.ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     return out;
 }
@@ -114,6 +154,7 @@ std::vector<DecodeOutput> DecodeScheduler::takeResults() {
 }
 
 void DecodeScheduler::workerLoop(std::stop_token stop) {
+    const auto com = wil::CoInitializeEx(COINIT_MULTITHREADED);  // WIC
     std::unique_lock lock(mutex_);
     for (;;) {
         if (!wake_.wait(lock, stop, [&] { return !queue_.empty(); }))

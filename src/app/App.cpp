@@ -16,6 +16,7 @@ namespace {
 constexpr UINT WM_APP_DECODED = WM_APP + 1;
 constexpr UINT WM_APP_FOLDER_CHANGED = WM_APP + 2;
 constexpr UINT_PTR kBenchTimer = 1;
+constexpr UINT_PTR kAnimationTimer = 2;
 constexpr wchar_t kHint[] = L"Arrastra una imagen aquí o pulsa Ctrl+O";
 
 using Clock = std::chrono::steady_clock;
@@ -70,16 +71,22 @@ uint64_t CacheBudget(const GpuDevice& gpu) {
 
 int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> args) {
     std::wstring file;
-    for (const auto& arg : args) {
-        if (arg == L"--bench")
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == L"--bench")
             bench_ = true;
-        else
-            file = arg;
+        else if (args[i] == L"--dump" && i + 1 < args.size()) {
+            bench_ = true;
+            dumpPath_ = args[++i];
+        } else
+            file = args[i];
     }
 
     window_.create(instance, this);
+    // Las pruebas automáticas no roban el foco; con --dump la ventana queda fuera de la pantalla.
+    if (!dumpPath_.empty())
+        SetWindowPos(window_.hwnd(), nullptr, -20000, -20000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     createGraphics();
-    ShowWindow(window_.hwnd(), showCommand);
+    ShowWindow(window_.hwnd(), bench_ ? SW_SHOWNOACTIVATE : showCommand);
 
     if (!file.empty())
         openFile(file);
@@ -137,7 +144,7 @@ void App::openFile(const std::wstring& path) {
 void App::openDialog() {
     auto dialog = wil::CoCreateInstance<IFileOpenDialog>(CLSID_FileOpenDialog);
     const COMDLG_FILTERSPEC filters[] = {
-        {L"Imágenes", L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png"},
+        {L"Imágenes", L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.apng;*.gif;*.webp;*.tif;*.tiff;*.bmp;*.dib;*.ico;*.jxr;*.wdp;*.dds"},
         {L"Todos los archivos", L"*.*"},
     };
     dialog->SetFileTypes(ARRAYSIZE(filters), filters);
@@ -171,16 +178,20 @@ void App::showCurrent() {
     if (currentPath_.empty())
         return;
 
+    const GpuImage* previous = displayed_.get();
     auto full = cache_->full(currentPath_);
     auto best = full ? full : cache_->preview(currentPath_);
     const auto error = errors_.find(currentPath_);
     if (best) {
-        displayed_ = std::move(best);
+        if (best != displayed_) {
+            frame_ = 0;
+            displayed_ = std::move(best);
+        }
         displayedPath_ = currentPath_;
         displayedIsPreview_ = !full;
         message_.clear();
         if (viewPath_ != currentPath_) {
-            view_.setImage(displayed_->width(), displayed_->height());
+            view_.setImage(displayed_->width(), displayed_->height(), displayed_->info().orientation);
             viewPath_ = currentPath_;
         }
     } else if (error != errors_.end()) {
@@ -191,6 +202,8 @@ void App::showCurrent() {
     }
     // Si aún no hay nada de la imagen pedida se mantiene la anterior: sin parpadeos al navegar rápido.
 
+    if (displayed_.get() != previous)
+        syncAnimation();
     scheduleJobs();
     updateTitle();
     render();
@@ -240,7 +253,7 @@ void App::onDecoded() {
         try {
             const auto uploadStart = Clock::now();
             cache_->put(out.path, out.kind == DecodeKind::Preview,
-                        std::make_shared<GpuImage>(*gpu_, out.staging, out.info));
+                        std::make_shared<GpuImage>(*gpu_, out.frames, out.info));
             if (bench_ && out.path == currentPath_ && benchPhase_ == 0)
                 benchDetail_ += std::format("{}: decode={:.1f} upload={:.1f} at={:.1f}; ",
                                             out.kind == DecodeKind::Preview ? "preview" : "full", out.ms,
@@ -273,19 +286,32 @@ void App::render() {
     // Sin nada que mostrar todavía (primera carga en curso) no se encola un frame vacío.
     if (!renderer_ || (!displayed_ && message_.empty()))
         return;
-    Scene scene;
-    scene.image = displayed_.get();
-    scene.transform = view_.transform();
-    scene.zoom = view_.zoom();
-    scene.message = message_;
-    scene.background = background();
     bool ok = false;
     try {
-        ok = renderer_->render(scene);
+        ok = renderer_->render(makeScene());
     } catch (...) {
     }
     if (!ok)
         onDeviceLost();
+}
+
+Scene App::makeScene() const {
+    Scene scene;
+    scene.image = displayed_.get();
+    scene.frame = displayed_ && frame_ < displayed_->frameCount() ? frame_ : 0;
+    scene.transform = view_.transform();
+    scene.zoom = view_.zoom();
+    scene.message = message_;
+    scene.background = background();
+    return scene;
+}
+
+// Programa el siguiente fotograma de la animación en pantalla (o detiene el temporizador).
+void App::syncAnimation() {
+    const HWND hwnd = window_.hwnd();
+    KillTimer(hwnd, kAnimationTimer);
+    if (displayed_ && displayed_->frameCount() > 1 && !IsIconic(hwnd))
+        SetTimer(hwnd, kAnimationTimer, displayed_->frameDelay(frame_ % displayed_->frameCount()), nullptr);
 }
 
 D2D1_COLOR_F App::background() const {
@@ -308,8 +334,15 @@ void App::updateTitle() {
             const wchar_t* state = !displayedIsPreview_            ? L""
                                    : errors_.contains(currentPath_) ? L" (solo vista reducida)"
                                                                     : L" (cargando…)";
-            title = std::format(L"{} — {}{} {}×{} — {:.0f} %{} — Visor", FileName(currentPath_), position, info.format,
-                                info.width, info.height, view_.zoom() * 100.0f, state);
+            std::wstring frames;
+            if (displayed_->frameCount() > 1)
+                frames = std::format(L" · {} fotogramas{}", displayed_->frameCount(),
+                                     info.truncatedAnimation ? L" (recortada por memoria)" : L"");
+            // Dimensiones tal como se ven, con la orientación EXIF aplicada.
+            const bool swap = info.orientation >= 5;
+            title = std::format(L"{} — {}{} {}×{}{} — {:.0f} %{} — Visor", FileName(currentPath_), position,
+                                info.format, swap ? info.height : info.width, swap ? info.width : info.height, frames,
+                                view_.zoom() * 100.0f, state);
         } else {
             title = std::format(L"{} — {}Visor", FileName(currentPath_), position);
         }
@@ -345,10 +378,22 @@ void App::benchStep() {
                 benchFullMs_ = MsSince(openStart_);
                 benchProcessMs_ = MsSinceProcessStart();
                 benchPhase_ = 1;
+                const auto& info = displayed_->info();
+                const std::wstring format = info.format;
+                benchDetail_ += std::format("format={} frames={} orientation={} size={}x{}; ",
+                                            std::string(format.begin(), format.end()), displayed_->frameCount(),
+                                            info.orientation, info.width, info.height);
+                if (!dumpPath_.empty()) {
+                    benchDetail_ += renderer_->renderToFile(makeScene(), dumpPath_) ? "dump=ok" : "dump=error";
+                    return finish(-1);
+                }
             }
         }
-        if (benchPhase_ == 0 && errors_.contains(currentPath_))
+        if (benchPhase_ == 0 && errors_.contains(currentPath_)) {
+            const std::wstring& error = errors_[currentPath_];
+            benchDetail_ += "error=" + std::string(error.begin(), error.end());
             return finish(-1);
+        }
     }
     if (benchPhase_ == 1) {
         const size_t next = folder_.index() + 1;
@@ -374,6 +419,7 @@ void App::benchStep() {
 LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_SIZE:
+        syncAnimation();  // pausa la animación mientras está minimizada
         if (renderer_ && wp != SIZE_MINIMIZED) {
             try {
                 renderer_->resize(LOWORD(lp), HIWORD(lp));
@@ -530,7 +576,11 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_TIMER:
-        if (wp == kBenchTimer) {
+        if (wp == kAnimationTimer && displayed_ && displayed_->frameCount() > 1) {
+            frame_ = (frame_ + 1) % displayed_->frameCount();
+            render();
+            syncAnimation();
+        } else if (wp == kBenchTimer) {
             KillTimer(hwnd, kBenchTimer);
             benchPhase_ = 4;
             benchStep();

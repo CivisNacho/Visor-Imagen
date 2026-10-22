@@ -2,6 +2,8 @@
 
 #include "decode/Decoder.h"
 
+#include <vector>
+
 // libjpeg-turbo (API TurboJPEG 3, SIMD).
 class JpegDecoder final : public IDecoder {
 public:
@@ -18,6 +20,13 @@ public:
     bool decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) override;
 
 private:
+    void scanMarkers();
+    bool decompress(uint8_t* data, uint32_t pitch, int pixelFormat);
+
     std::span<const uint8_t> bytes_;
     void* handle_;
+    bool cmyk_ = false;
+    bool adobe_ = false;  // APP14 de Adobe: CMYK almacenado invertido
+    uint8_t orientation_ = 1;
+    std::vector<uint8_t> icc_;
 };

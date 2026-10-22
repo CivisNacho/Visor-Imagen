@@ -8,9 +8,14 @@ constexpr float kMinZoom = 0.01f;
 constexpr float kMaxZoom = 64.0f;
 }  // namespace
 
-void ViewState::setImage(uint32_t width, uint32_t height) {
-    iw_ = float(width);
-    ih_ = float(height);
+void ViewState::setImage(uint32_t width, uint32_t height, uint8_t orientation) {
+    rawWidth_ = float(width);
+    rawHeight_ = float(height);
+    orientation_ = orientation >= 1 && orientation <= 8 ? orientation : 1;
+    // Las orientaciones 5–8 incluyen un giro de 90°: intercambian ancho y alto.
+    const bool swap = orientation_ >= 5;
+    iw_ = swap ? rawHeight_ : rawWidth_;
+    ih_ = swap ? rawWidth_ : rawHeight_;
     quarter_ = 0;
     fit();
 }
@@ -97,11 +102,20 @@ D2D1_MATRIX_3X2_F ViewState::transform() const {
     static const float sinTable[4] = {0, 1, 0, -1};
     const M rotation(cosTable[quarter_], sinTable[quarter_], -sinTable[quarter_], cosTable[quarter_], 0, 0);
 
-    M m = M::Translation(-iw_ / 2, -ih_ / 2) * rotation * M::Scale(zoom_, zoom_) *
+    // Orientación EXIF como matriz exacta (x' = x·m11 + y·m21, y' = x·m12 + y·m22):
+    // 2 espejo H, 3 180°, 4 espejo V, 5 transpuesta, 6 90° horario, 7 transversa, 8 90° antihorario.
+    static const float orientTable[9][4] = {
+        {1, 0, 0, 1}, {1, 0, 0, 1},  {-1, 0, 0, 1}, {-1, 0, 0, -1}, {1, 0, 0, -1},
+        {0, 1, 1, 0}, {0, 1, -1, 0}, {0, -1, -1, 0}, {0, -1, 1, 0},
+    };
+    const float* o = orientTable[orientation_];
+    const M orient(o[0], o[1], o[2], o[3], 0, 0);
+
+    M m = M::Translation(-rawWidth_ / 2, -rawHeight_ / 2) * orient * rotation * M::Scale(zoom_, zoom_) *
           M::Translation(vw_ / 2 + pan_.x, vh_ / 2 + pan_.y);
 
     // Alinea la esquina superior izquierda a píxel entero: nitidez perfecta al 100 %.
-    const D2D1_POINT_2F corners[] = {{0, 0}, {iw_, 0}, {0, ih_}, {iw_, ih_}};
+    const D2D1_POINT_2F corners[] = {{0, 0}, {rawWidth_, 0}, {0, rawHeight_}, {rawWidth_, rawHeight_}};
     float minX = INFINITY, minY = INFINITY;
     for (const auto& c : corners) {
         const auto p = m.TransformPoint(c);

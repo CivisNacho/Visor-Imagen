@@ -19,6 +19,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(libjpeg-turbo CONFIG REQUIRED)
 find_package(SPNG CONFIG REQUIRED)
 find_package(wil CONFIG REQUIRED)
+find_package(WebP CONFIG REQUIRED)
+find_package(GIF REQUIRED)
+find_package(lcms2 CONFIG REQUIRED)
 
 add_executable(Visor WIN32
   src/app/main.cpp
@@ -34,8 +37,13 @@ add_executable(Visor WIN32
   src/pipeline/ImageCache.cpp
   src/pipeline/FolderModel.cpp
   src/decode/Decoder.cpp
+  src/decode/ColorManager.cpp
+  src/decode/Exif.cpp
+  src/decode/GifDecoder.cpp
   src/decode/JpegDecoder.cpp
   src/decode/PngDecoder.cpp
+  src/decode/WebpDecoder.cpp
+  src/decode/WicDecoder.cpp
 )
 
 target_include_directories(Visor PRIVATE src)
@@ -47,5 +55,8 @@ target_link_libraries(Visor PRIVATE
   $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>
   $<IF:$<TARGET_EXISTS:spng::spng>,spng::spng,spng::spng_static>
   WIL::WIL
-  d3d11 dxgi d2d1 dwrite dcomp dwmapi shlwapi
+  WebP::webp WebP::webpdemux
+  GIF::GIF
+  lcms2::lcms2
+  d3d11 dxgi d2d1 dwrite dcomp dwmapi shlwapi windowscodecs propsys
 )
