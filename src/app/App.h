@@ -1,7 +1,9 @@
 #pragma once
 
 #include "app/Window.h"
-#include "decode/Decoder.h"
+#include "pipeline/DecodeScheduler.h"
+#include "pipeline/FolderModel.h"
+#include "pipeline/ImageCache.h"
 #include "render/GpuDevice.h"
 #include "render/GpuImage.h"
 #include "render/Renderer.h"
@@ -9,19 +11,10 @@
 
 #include <chrono>
 #include <memory>
-#include <mutex>
 #include <span>
 #include <string>
-#include <thread>
-
-struct LoadResult {
-    uint64_t generation = 0;
-    ImageInfo info;
-    StagingImage staging;
-    std::wstring error;
-    double decodeMs = 0;  // incluye mapMs
-    double mapMs = 0;
-};
+#include <unordered_map>
+#include <unordered_set>
 
 class App {
 public:
@@ -31,35 +24,51 @@ public:
 private:
     void createGraphics();
     void onDeviceLost();
-    void open(const std::wstring& path);
+    void openFile(const std::wstring& path);
     void openDialog();
-    void cancelLoad();
-    void onLoaded();
+    void navigate(int delta);
+    void navigateTo(size_t index);
+    // Muestra lo mejor que haya en caché para la imagen actual y reprograma los trabajos.
+    void showCurrent();
+    void scheduleJobs();
+    void onDecoded();
+    void onFolderChanged();
     void render();
+    D2D1_COLOR_F background() const;
     void viewChanged();
     void updateTitle();
+    void benchStep();
 
     Window window_;
     std::unique_ptr<GpuDevice> gpu_;
     std::unique_ptr<Renderer> renderer_;
-    std::unique_ptr<GpuImage> image_;
+    std::unique_ptr<ImageCache> cache_;
+    FolderModel folder_;
     ViewState view_;
-    ImageInfo info_;
-    std::wstring path_;
+
+    std::wstring currentPath_;                             // imagen pedida
+    std::shared_ptr<GpuImage> displayed_;                  // imagen en pantalla (puede ser la anterior)
+    std::wstring displayedPath_;
+    bool displayedIsPreview_ = false;
+    std::wstring viewPath_;                                // imagen para la que se ajustó view_
+    std::unordered_map<std::wstring, std::wstring> errors_;  // ruta → error, para no reintentar
+    std::unordered_set<std::wstring> noPreview_;              // vista previa innecesaria o fallida
     std::wstring message_;
+    int direction_ = 1;
 
     bool dragging_ = false;
     POINT lastMouse_{};
     int deviceResets_ = 0;
 
     bool bench_ = false;
-    int benchRuns_ = 0;
+    int benchPhase_ = 0;
+    double benchPreviewMs_ = -1;
+    double benchFullMs_ = -1;
+    double benchProcessMs_ = -1;
+    std::string benchDetail_;
     int exitCode_ = 0;
     std::chrono::steady_clock::time_point openStart_;
 
-    uint64_t generation_ = 0;
-    std::mutex pendingMutex_;
-    std::unique_ptr<LoadResult> pending_;
-    // Último miembro: se detiene y se une antes de destruir el dispositivo GPU.
-    std::jthread loader_;
+    // Último miembro: sus hilos se detienen antes de destruir la caché y el dispositivo GPU.
+    std::unique_ptr<DecodeScheduler> scheduler_;
 };

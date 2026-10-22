@@ -30,6 +30,9 @@ add_executable(Visor WIN32
   src/render/Renderer.cpp
   src/view/ViewState.cpp
   src/pipeline/MappedFile.cpp
+  src/pipeline/DecodeScheduler.cpp
+  src/pipeline/ImageCache.cpp
+  src/pipeline/FolderModel.cpp
   src/decode/Decoder.cpp
   src/decode/JpegDecoder.cpp
   src/decode/PngDecoder.cpp
@@ -44,5 +47,5 @@ target_link_libraries(Visor PRIVATE
   $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>
   $<IF:$<TARGET_EXISTS:spng::spng>,spng::spng,spng::spng_static>
   WIL::WIL
-  d3d11 dxgi d2d1 dwrite dcomp dwmapi
+  d3d11 dxgi d2d1 dwrite dcomp dwmapi shlwapi
 )

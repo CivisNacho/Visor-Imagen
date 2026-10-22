@@ -21,8 +21,14 @@ Salida: `build/x64/Release/Visor.exe`.
 
 `Visor.exe [archivo]`, arrastrar y soltar, o Ctrl+O.
 
+Al abrir un archivo se lista su carpeta (orden natural, como el Explorador) y se vigilan los cambios.
+Las imágenes vecinas (±2) se precargan en VRAM: pasar a la siguiente cuesta un frame.
+
 | Tecla / ratón | Acción |
 |---|---|
+| `→` `Espacio` `AvPág` / `←` `Retroceso` `RePág` | Imagen siguiente / anterior |
+| `Inicio` / `Fin` | Primera / última imagen |
+| Botones laterales del ratón | Anterior / siguiente |
 | Rueda | Zoom en el cursor |
 | Arrastrar | Paneo |
 | Doble clic | Ajustar ↔ 100 % |
@@ -33,7 +39,8 @@ Salida: `build/x64/Release/Visor.exe`.
 
 ## Benchmark
 
-`Visor.exe --bench <archivo>` abre la imagen dos veces (en frío y en caliente), escribe los tiempos en stdout y sale:
+`Visor.exe --bench <archivo>` mide el tiempo hasta la vista previa y hasta la imagen completa y, cuando
+termina el prefetch, el paso a la siguiente imagen. Escribe los tiempos en stdout y sale:
 
 ```bash
 cmd /c "build\x64\Release\Visor.exe --bench imagen.jpg | more"

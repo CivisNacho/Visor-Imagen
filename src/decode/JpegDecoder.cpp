@@ -32,8 +32,10 @@ bool JpegDecoder::readInfo(ImageInfo& info) {
     return true;
 }
 
-bool JpegDecoder::decode(const DecodeTarget& target, const std::stop_token& stop) {
+bool JpegDecoder::decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) {
     if (stop.stop_requested())
+        return false;
+    if (tj3SetScalingFactor(handle_, tjscalingfactor{1, int(denominator)}) != 0)
         return false;
     // TurboJPEG escribe filas completas en orden y nunca lee el destino: apto para write-combined.
     // TJPF_BGRA garantiza alfa = 0xFF, que ya es "premultiplicado".

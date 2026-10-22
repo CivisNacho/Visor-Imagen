@@ -26,6 +26,9 @@ public:
     void setDpi(UINT dpi);
     // Devuelve false si hay que recrear el dispositivo.
     bool render(const Scene& scene);
+    // Compila por adelantado los shaders de D2D del primer frame y presenta el fondo.
+    // Se llama mientras el primer archivo se decodifica, con el hilo de UI ocioso.
+    void warmUp(D2D1_COLOR_F background);
 
     // Tiempos del último frame (modo --bench).
     double lastWaitMs = 0;

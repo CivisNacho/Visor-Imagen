@@ -13,7 +13,9 @@ public:
     ~JpegDecoder() override;
 
     bool readInfo(ImageInfo& info) override;
-    bool decode(const DecodeTarget& target, const std::stop_token& stop) override;
+    // Escalado en el dominio DCT: 1/8 cuesta una fracción de la decodificación completa.
+    uint32_t maxScaleDenominator() const override { return 8; }
+    bool decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) override;
 
 private:
     std::span<const uint8_t> bytes_;

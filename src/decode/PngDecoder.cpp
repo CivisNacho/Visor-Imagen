@@ -51,7 +51,9 @@ bool PngDecoder::readInfo(ImageInfo& info) {
     return true;
 }
 
-bool PngDecoder::decode(const DecodeTarget& target, const std::stop_token& stop) {
+bool PngDecoder::decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) {
+    if (denominator != 1)
+        return false;
     spng_ihdr ihdr{};
     if (spng_get_ihdr(ctx_, &ihdr) != 0)
         return false;

@@ -18,7 +18,7 @@ public:
     ~PngDecoder() override;
 
     bool readInfo(ImageInfo& info) override;
-    bool decode(const DecodeTarget& target, const std::stop_token& stop) override;
+    bool decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) override;
 
 private:
     spng_ctx* ctx_;

@@ -1,19 +1,21 @@
 #include "app/App.h"
 
-#include "pipeline/MappedFile.h"
-
+#include <dxgi1_4.h>
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <wil/resource.h>
 #include <wil/result.h>
 #include <windowsx.h>
 
+#include <algorithm>
 #include <cmath>
 #include <format>
 
 namespace {
 
-constexpr UINT WM_APP_LOADED = WM_APP + 1;
+constexpr UINT WM_APP_DECODED = WM_APP + 1;
+constexpr UINT WM_APP_FOLDER_CHANGED = WM_APP + 2;
+constexpr UINT_PTR kBenchTimer = 1;
 constexpr wchar_t kHint[] = L"Arrastra una imagen aquí o pulsa Ctrl+O";
 
 using Clock = std::chrono::steady_clock;
@@ -45,44 +47,23 @@ void WriteOutput(const std::string& text) {
     OutputDebugStringA(text.c_str());
 }
 
-// Se ejecuta en el hilo de carga: archivo → decodificador → textura staging mapeada.
-std::unique_ptr<LoadResult> Load(const std::stop_token& stop, const GpuDevice& gpu, const std::wstring& path) {
-    auto result = std::make_unique<LoadResult>();
-    const auto start = Clock::now();
-    try {
-        MappedFile file;
-        auto decoder = file.open(path) ? CreateDecoder(file.bytes()) : nullptr;
-        if (!file.bytes().data())
-            result->error = L"No se pudo abrir el archivo.";
-        else if (!decoder)
-            result->error = L"Formato no soportado todavía.";
-        else if (!SafeReadInfo(*decoder, result->info))
-            result->error = L"El archivo está dañado o usa una variante no soportada.";
-        else if (result->info.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-                 result->info.height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
-            result->error = L"Imagen mayor de 16384 px: requiere teselado (fase 6).";
-        else {
-            const auto mapStart = Clock::now();
-            result->staging = gpu.createStaging(result->info.width, result->info.height);
-            uint32_t pitch = 0;
-            auto* data = static_cast<uint8_t*>(gpu.map(result->staging, pitch));
-            result->mapMs = MsSince(mapStart);
-            bool ok = false;
-            if (data) {
-                auto unmap = wil::scope_exit([&] { gpu.unmap(result->staging); });
-                ok = SafeDecode(*decoder, {data, pitch}, stop);
-            }
-            if (!ok) {
-                result->staging = {};
-                result->error = L"No se pudo decodificar la imagen.";
-            }
-        }
-    } catch (...) {
-        result->staging = {};
-        result->error = L"Error interno al cargar la imagen.";
-    }
-    result->decodeMs = MsSince(start);
-    return result;
+// La mitad del presupuesto de memoria de vídeo que el sistema concede, entre 256 MB y 2 GB.
+// En GPUs integradas (memoria unificada) la "VRAM" es RAM del sistema: máximo 1 GB.
+uint64_t CacheBudget(const GpuDevice& gpu) {
+    constexpr uint64_t kMin = 256ull << 20;
+    D3D11_FEATURE_DATA_D3D11_OPTIONS2 options{};
+    const bool unified = SUCCEEDED(gpu.d3d()->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &options,
+                                                                  sizeof(options))) &&
+                         options.UnifiedMemoryArchitecture;
+    const uint64_t kMax = (unified ? 1024ull : 2048ull) << 20;
+    wil::com_ptr<IDXGIAdapter> adapter;
+    DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+    if (FAILED(gpu.dxgi()->GetAdapter(adapter.put())))
+        return kMin;
+    const auto adapter3 = adapter.try_query<IDXGIAdapter3>();
+    if (!adapter3 || FAILED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory)))
+        return kMin;
+    return std::clamp(memory.Budget / 2, kMin, kMax);
 }
 
 }  // namespace
@@ -101,9 +82,11 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
     ShowWindow(window_.hwnd(), showCommand);
 
     if (!file.empty())
-        open(file);
+        openFile(file);
     else
         message_ = kHint;
+    if (!displayed_ && message_.empty())
+        renderer_->warmUp(background());
     render();
 
     MSG msg;
@@ -121,47 +104,34 @@ void App::createGraphics() {
     gpu_ = std::make_unique<GpuDevice>();
     renderer_ = std::make_unique<Renderer>(*gpu_, hwnd, UINT(rc.right), UINT(rc.bottom));
     renderer_->setDpi(GetDpiForWindow(hwnd));
+    cache_ = std::make_unique<ImageCache>(CacheBudget(*gpu_));
+    scheduler_ = std::make_unique<DecodeScheduler>(*gpu_, [hwnd] { PostMessageW(hwnd, WM_APP_DECODED, 0, 0); });
     view_.setViewport(float(rc.right), float(rc.bottom));
 }
 
 void App::onDeviceLost() {
     // Driver actualizado, GPU reiniciada o desconectada: se recrea todo sin cerrar la app.
+    // La vista (zoom, paneo, rotación) se conserva porque viewPath_ no cambia.
     if (++deviceResets_ > 3)
         THROW_HR(DXGI_ERROR_DEVICE_REMOVED);
-    cancelLoad();
-    image_.reset();
+    scheduler_.reset();
+    displayed_.reset();
+    cache_.reset();
     renderer_.reset();
     gpu_.reset();
     createGraphics();
-    if (!path_.empty())
-        open(path_);
-    render();
+    showCurrent();
 }
 
-void App::cancelLoad() {
-    loader_.request_stop();
-    if (loader_.joinable())
-        loader_.join();
-    std::lock_guard lock(pendingMutex_);
-    pending_.reset();
-}
-
-void App::open(const std::wstring& path) {
-    cancelLoad();
-    path_ = path;
-    const uint64_t generation = ++generation_;
+void App::openFile(const std::wstring& path) {
     openStart_ = Clock::now();
-    loader_ = std::jthread([this, generation, path, gpu = gpu_.get(), hwnd = window_.hwnd()](std::stop_token stop) {
-        auto result = Load(stop, *gpu, path);
-        if (stop.stop_requested())
-            return;
-        result->generation = generation;
-        {
-            std::lock_guard lock(pendingMutex_);
-            pending_ = std::move(result);
-        }
-        PostMessageW(hwnd, WM_APP_LOADED, 0, 0);
-    });
+    errors_.clear();
+    noPreview_.clear();
+    folder_.open(path, window_.hwnd(), WM_APP_FOLDER_CHANGED);
+    if (folder_.empty())
+        return;
+    currentPath_ = folder_.current();
+    showCurrent();
 }
 
 void App::openDialog() {
@@ -178,69 +148,137 @@ void App::openDialog() {
         return;
     wil::unique_cotaskmem_string path;
     if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)))
-        open(path.get());
+        openFile(path.get());
 }
 
-void App::onLoaded() {
-    std::unique_ptr<LoadResult> result;
-    {
-        std::lock_guard lock(pendingMutex_);
-        result = std::move(pending_);
-    }
-    if (!result || result->generation != generation_)
+void App::navigate(int delta) {
+    if (folder_.empty())
+        return;
+    direction_ = delta < 0 ? -1 : 1;
+    const auto last = ptrdiff_t(folder_.size()) - 1;
+    navigateTo(size_t(std::clamp(ptrdiff_t(folder_.index()) + delta, ptrdiff_t(0), last)));
+}
+
+void App::navigateTo(size_t index) {
+    if (folder_.empty() || index == folder_.index())
+        return;
+    folder_.moveTo(index);
+    currentPath_ = folder_.current();
+    showCurrent();
+}
+
+void App::showCurrent() {
+    if (currentPath_.empty())
         return;
 
-    const double receivedMs = MsSince(openStart_);
-    const auto uploadStart = Clock::now();
-    if (result->error.empty()) {
-        try {
-            image_ = std::make_unique<GpuImage>(*gpu_, result->staging);
-            info_ = result->info;
-            view_.setImage(info_.width, info_.height);
-            message_.clear();
-        } catch (...) {
-            image_.reset();
-            message_ = L"No se pudo subir la imagen a la GPU.";
+    auto full = cache_->full(currentPath_);
+    auto best = full ? full : cache_->preview(currentPath_);
+    const auto error = errors_.find(currentPath_);
+    if (best) {
+        displayed_ = std::move(best);
+        displayedPath_ = currentPath_;
+        displayedIsPreview_ = !full;
+        message_.clear();
+        if (viewPath_ != currentPath_) {
+            view_.setImage(displayed_->width(), displayed_->height());
+            viewPath_ = currentPath_;
         }
-    } else {
-        image_.reset();
-        message_ = result->error;
+    } else if (error != errors_.end()) {
+        displayed_.reset();
+        displayedPath_.clear();
+        viewPath_.clear();
+        message_ = error->second;
     }
-    result->staging = {};  // la copia en VRAM ya está encolada; se libera la RAM
-    const double uploadMs = MsSince(uploadStart);
+    // Si aún no hay nada de la imagen pedida se mantiene la anterior: sin parpadeos al navegar rápido.
 
+    scheduleJobs();
     updateTitle();
-    const auto renderStart = Clock::now();
     render();
-    const double renderMs = MsSince(renderStart);
+    benchStep();
+}
 
-    if (bench_) {
-        WriteOutput(std::format("ok={} size={}x{} map_ms={:.2f} decode_ms={:.2f} received_ms={:.2f} "
-                                "upload_submit_ms={:.2f} render_ms={:.2f} (wait={:.2f} draw={:.2f} present={:.2f}) "
-                                "open_to_frame_ms={:.2f} process_start_to_frame_ms={:.2f}\n",
-                                image_ ? 1 : 0, info_.width, info_.height, result->mapMs, result->decodeMs,
-                                receivedMs, uploadMs, renderMs, renderer_->lastWaitMs, renderer_->lastDrawMs,
-                                renderer_->lastPresentMs, MsSince(openStart_), MsSinceProcessStart()));
-        exitCode_ = image_ ? 0 : 1;
-        // Segunda pasada para medir el estado estable (sin costes de calentamiento).
-        if (image_ && ++benchRuns_ < 2)
-            open(path_);
-        else
-            PostQuitMessage(exitCode_);
+void App::scheduleJobs() {
+    std::vector<DecodeJob> jobs;
+    std::vector<std::wstring> keep{currentPath_};
+    if (!cache_->full(currentPath_) && !errors_.contains(currentPath_)) {
+        RECT rc{};
+        GetClientRect(window_.hwnd(), &rc);
+        if (!cache_->preview(currentPath_) && !noPreview_.contains(currentPath_))
+            jobs.push_back({currentPath_, DecodeKind::Preview, 0, UINT(rc.right), UINT(rc.bottom)});
+        jobs.push_back({currentPath_, DecodeKind::Full, 1});
     }
+    // Prefetch ±2, primero en la dirección en que se navega. Solo cuando la actual ya está
+    // completa, para que no compita con ella por CPU, ancho de banda y GPU.
+    const bool currentDone = cache_->full(currentPath_) || errors_.contains(currentPath_);
+    int priority = 2;
+    for (int distance = 1; currentDone && distance <= 2; ++distance) {
+        for (const int sign : {direction_, -direction_}) {
+            const ptrdiff_t i = ptrdiff_t(folder_.index()) + sign * distance;
+            if (folder_.empty() || i < 0 || i >= ptrdiff_t(folder_.size()))
+                continue;
+            const std::wstring& path = folder_.at(size_t(i));
+            keep.push_back(path);
+            if (!cache_->full(path) && !errors_.contains(path))
+                jobs.push_back({path, DecodeKind::Full, priority++});
+        }
+    }
+    cache_->setProtected(std::move(keep));
+    scheduler_->setJobs(std::move(jobs));
+}
+
+void App::onDecoded() {
+    for (auto& out : scheduler_->takeResults()) {
+        if (out.kind == DecodeKind::Preview && (out.skipped || !out.error.empty())) {
+            // Un fallo de la vista previa no importa: la decodificación completa decide.
+            noPreview_.insert(out.path);
+            continue;
+        }
+        if (!out.error.empty()) {
+            errors_[out.path] = std::move(out.error);
+            continue;
+        }
+        try {
+            const auto uploadStart = Clock::now();
+            cache_->put(out.path, out.kind == DecodeKind::Preview,
+                        std::make_shared<GpuImage>(*gpu_, out.staging, out.info));
+            if (bench_ && out.path == currentPath_ && benchPhase_ == 0)
+                benchDetail_ += std::format("{}: decode={:.1f} upload={:.1f} at={:.1f}; ",
+                                            out.kind == DecodeKind::Preview ? "preview" : "full", out.ms,
+                                            MsSince(uploadStart), MsSince(openStart_));
+        } catch (...) {
+            if (out.kind == DecodeKind::Full)
+                errors_[out.path] = L"No se pudo subir la imagen a la GPU.";
+        }
+    }
+    showCurrent();
+}
+
+void App::onFolderChanged() {
+    folder_.rescan();
+    errors_.clear();
+    noPreview_.clear();
+    if (folder_.empty()) {
+        currentPath_.clear();
+        displayed_.reset();
+        message_ = kHint;
+        updateTitle();
+        render();
+        return;
+    }
+    currentPath_ = folder_.current();
+    showCurrent();
 }
 
 void App::render() {
     // Sin nada que mostrar todavía (primera carga en curso) no se encola un frame vacío.
-    if (!renderer_ || (!image_ && message_.empty()))
+    if (!renderer_ || (!displayed_ && message_.empty()))
         return;
     Scene scene;
-    scene.image = image_.get();
+    scene.image = displayed_.get();
     scene.transform = view_.transform();
     scene.zoom = view_.zoom();
     scene.message = message_;
-    scene.background = window_.hasBackdrop() && !window_.isFullscreen() ? D2D1::ColorF(0, 0.0f)
-                                                                         : D2D1::ColorF(0x202020);
+    scene.background = background();
     bool ok = false;
     try {
         ok = renderer_->render(scene);
@@ -250,6 +288,11 @@ void App::render() {
         onDeviceLost();
 }
 
+D2D1_COLOR_F App::background() const {
+    // Transparente sobre Mica; sólido en pantalla completa o en Windows 10.
+    return window_.hasBackdrop() && !window_.isFullscreen() ? D2D1::ColorF(0, 0.0f) : D2D1::ColorF(0x202020);
+}
+
 void App::viewChanged() {
     render();
     updateTitle();
@@ -257,12 +300,75 @@ void App::viewChanged() {
 
 void App::updateTitle() {
     std::wstring title = L"Visor";
-    if (image_)
-        title = std::format(L"{} — {} {}×{} — {:.0f} % — Visor", FileName(path_), info_.format, info_.width,
-                            info_.height, view_.zoom() * 100.0f);
-    else if (!path_.empty())
-        title = std::format(L"{} — Visor", FileName(path_));
+    if (!currentPath_.empty()) {
+        const std::wstring position =
+            folder_.empty() ? std::wstring() : std::format(L"{}/{} — ", folder_.index() + 1, folder_.size());
+        if (displayed_ && displayedPath_ == currentPath_) {
+            const auto& info = displayed_->info();
+            const wchar_t* state = !displayedIsPreview_            ? L""
+                                   : errors_.contains(currentPath_) ? L" (solo vista reducida)"
+                                                                    : L" (cargando…)";
+            title = std::format(L"{} — {}{} {}×{} — {:.0f} %{} — Visor", FileName(currentPath_), position, info.format,
+                                info.width, info.height, view_.zoom() * 100.0f, state);
+        } else {
+            title = std::format(L"{} — {}Visor", FileName(currentPath_), position);
+        }
+    }
     SetWindowTextW(window_.hwnd(), title.c_str());
+}
+
+// --bench: tiempo hasta la vista previa y hasta la imagen completa, y después
+// el paso a la siguiente imagen ya precargada. Escribe una línea y sale.
+void App::benchStep() {
+    // Fases: 0 carga de la actual, 1 espera al prefetch, 3 espera de asentamiento, 4 navegar, 2 fin.
+    if (!bench_ || benchPhase_ == 2 || benchPhase_ == 3)
+        return;
+    const auto finish = [&](double nextMs) {
+        benchPhase_ = 2;
+        exitCode_ = benchFullMs_ >= 0 ? 0 : 1;
+        WriteOutput(std::format("ok={} preview_ms={:.2f} full_ms={:.2f} process_start_to_full_ms={:.2f} "
+                                "next_ms={:.2f} (wait={:.2f} draw={:.2f} present={:.2f}) folder_size={} cache_mb={}/{}\n",
+                                exitCode_ == 0 ? 1 : 0, benchPreviewMs_, benchFullMs_, benchProcessMs_, nextMs,
+                                renderer_->lastWaitMs, renderer_->lastDrawMs, renderer_->lastPresentMs,
+                                folder_.size(), cache_->used() >> 20, cache_->budget() >> 20));
+        WriteOutput("  " + benchDetail_ + "\n");
+        PostQuitMessage(exitCode_);
+    };
+
+    if (benchPhase_ == 0) {
+        if (displayed_ && displayedPath_ == currentPath_) {
+            benchDetail_ += std::format("frame: wait={:.1f} draw={:.1f} present={:.1f}; ", renderer_->lastWaitMs,
+                                        renderer_->lastDrawMs, renderer_->lastPresentMs);
+            if (displayedIsPreview_ && benchPreviewMs_ < 0)
+                benchPreviewMs_ = MsSince(openStart_);
+            if (!displayedIsPreview_) {
+                benchFullMs_ = MsSince(openStart_);
+                benchProcessMs_ = MsSinceProcessStart();
+                benchPhase_ = 1;
+            }
+        }
+        if (benchPhase_ == 0 && errors_.contains(currentPath_))
+            return finish(-1);
+    }
+    if (benchPhase_ == 1) {
+        const size_t next = folder_.index() + 1;
+        if (next >= folder_.size() || errors_.contains(folder_.at(next)))
+            return finish(-1);
+        // Se espera a que termine todo el prefetch (±2) y a que la GPU se asiente,
+        // que es la situación normal cuando el usuario pasa a la siguiente imagen.
+        for (size_t i = folder_.index() > 2 ? folder_.index() - 2 : 0; i <= next + 1 && i < folder_.size(); ++i) {
+            if (!cache_->full(folder_.at(i)) && !errors_.contains(folder_.at(i)))
+                return;
+        }
+        benchPhase_ = 3;
+        SetTimer(window_.hwnd(), kBenchTimer, 300, nullptr);
+    }
+    if (benchPhase_ == 4) {
+        benchPhase_ = 2;  // evita reentrar desde showCurrent
+        const auto start = Clock::now();
+        navigate(+1);
+        finish(MsSince(start));
+    }
 }
 
 LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -340,10 +446,33 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         viewChanged();
         return 0;
 
+    case WM_XBUTTONUP:
+        navigate(GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? -1 : 1);
+        return TRUE;
+
     case WM_KEYDOWN: {
         const bool ctrl = GetKeyState(VK_CONTROL) < 0;
         const bool shift = GetKeyState(VK_SHIFT) < 0;
         switch (wp) {
+        case VK_RIGHT:
+        case VK_NEXT:
+        case VK_SPACE:
+            navigate(+1);
+            break;
+        case VK_LEFT:
+        case VK_PRIOR:
+        case VK_BACK:
+            navigate(-1);
+            break;
+        case VK_HOME:
+            direction_ = 1;
+            navigateTo(0);
+            break;
+        case VK_END:
+            direction_ = -1;
+            if (!folder_.empty())
+                navigateTo(folder_.size() - 1);
+            break;
         case 'O':
             if (ctrl)
                 openDialog();
@@ -391,17 +520,29 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const auto drop = reinterpret_cast<HDROP>(wp);
         wchar_t path[32768];
         if (DragQueryFileW(drop, 0, path, ARRAYSIZE(path)))
-            open(path);
+            openFile(path);
         DragFinish(drop);
         return 0;
     }
 
-    case WM_APP_LOADED:
-        onLoaded();
+    case WM_APP_DECODED:
+        onDecoded();
+        return 0;
+
+    case WM_TIMER:
+        if (wp == kBenchTimer) {
+            KillTimer(hwnd, kBenchTimer);
+            benchPhase_ = 4;
+            benchStep();
+        }
+        return 0;
+
+    case WM_APP_FOLDER_CHANGED:
+        onFolderChanged();
         return 0;
 
     case WM_DESTROY:
-        cancelLoad();
+        scheduler_.reset();
         PostQuitMessage(exitCode_);
         return 0;
     }
