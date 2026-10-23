@@ -9,6 +9,22 @@
       "binaryDir": "${sourceDir}/build/x64"
     },
     {
+      "name": "x86",
+      "displayName": "Windows x86 (Visual Studio 2022)",
+      "inherits": "x64",
+      "architecture": "Win32",
+      "binaryDir": "${sourceDir}/build/x86",
+      "cacheVariables": { "VCPKG_TARGET_TRIPLET": "x86-windows-visor" }
+    },
+    {
+      "name": "arm64",
+      "displayName": "Windows ARM64 (Visual Studio 2022)",
+      "inherits": "x64",
+      "architecture": "ARM64",
+      "binaryDir": "${sourceDir}/build/arm64",
+      "cacheVariables": { "VCPKG_TARGET_TRIPLET": "arm64-windows-visor" }
+    },
+    {
       "name": "x64-fuzz",
       "displayName": "Fuzzers (libFuzzer + ASan)",
       "inherits": "x64",
@@ -18,7 +34,12 @@
   ],
   "buildPresets": [
     { "name": "x64-release", "configurePreset": "x64", "configuration": "Release" },
+    { "name": "x86-release", "configurePreset": "x86", "configuration": "Release" },
+    { "name": "arm64-release", "configurePreset": "arm64", "configuration": "Release" },
     { "name": "x64-debug", "configurePreset": "x64", "configuration": "Debug" },
     { "name": "x64-fuzz", "configurePreset": "x64-fuzz", "configuration": "Release" }
+  ],
+  "testPresets": [
+    { "name": "x64", "configurePreset": "x64", "configuration": "Release", "output": { "outputOnFailure": true } }
   ]
 }

@@ -5,6 +5,7 @@
 #include "decode/JpegDecoder.h"
 #include "decode/JxlImageDecoder.h"
 #include "decode/PngDecoder.h"
+#include "decode/TiffDecoder.h"
 #include "decode/WebpDecoder.h"
 #include "decode/WicDecoder.h"
 #include "isolation/DecodeHost.h"
@@ -48,7 +49,12 @@ std::unique_ptr<IDecoder> CreateDecoder(std::span<const uint8_t> bytes, HANDLE f
     if (psd || IsHeif(bytes))
         return std::make_unique<IsolatedDecoder>(file, psd);
     // Respaldo universal: TIFF, BMP, ICO, JPEG XR, DDS y los códecs instalados en el sistema.
-    return WicDecoder::Create(bytes);
+    if (auto wic = WicDecoder::Create(bytes))
+        return wic;
+    // Variantes de TIFF que WIC no abre (YCbCr sin comprimir, CIELAB, 2–7 bits...): libtiff, aislado.
+    if (TiffDecoder::Probe(bytes))
+        return std::make_unique<IsolatedDecoder>(file, false);
+    return nullptr;
 }
 
 bool IsSupportedExtension(std::wstring_view extension) {

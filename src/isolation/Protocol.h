@@ -13,7 +13,7 @@ inline constexpr uint32_t kHostMagic = 0x56534448;  // "VSDH"
 enum class HostOp : uint32_t { Open = 1, Decode = 2 };
 
 // Los nombres de formato viajan como código: ImageInfo::format debe apuntar a literales.
-enum class HostFormat : uint32_t { Unknown, Psd, Psb, PsdThumbnail, Heic };
+enum class HostFormat : uint32_t { Unknown, Psd, Psb, PsdThumbnail, Heic, Tiff };
 
 struct HostRequest {
     uint32_t magic = kHostMagic;

@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include <wil/resource.h>
+
 #include <functional>
 
 class App;
@@ -13,6 +15,7 @@ public:
     struct Caption {
         float height = 0;       // alto de la barra de título, en píxeles de cliente (0 en pantalla completa)
         float buttonsLeft = 0;  // x donde empiezan los botones de sistema
+        float inset = 0;        // maximizada: parte superior del cliente que queda fuera de la pantalla
     };
 
     void create(HINSTANCE instance, App* app);
@@ -21,6 +24,8 @@ public:
     void toggleFullscreen();
     bool isFullscreen() const { return fullscreen_; }
     bool hasBackdrop() const { return backdrop_; }
+    // Iconos de la ventana (barra de tareas, Alt+Tab, barra de título) al tamaño de ese DPI.
+    void updateIcons(UINT dpi);
 
     Caption caption() const;
     // Qué puntos de la barra de título son controles de la app (el resto sirve para arrastrar la ventana).
@@ -33,6 +38,8 @@ private:
     void applyBackdrop();
 
     HWND hwnd_ = nullptr;
+    HINSTANCE instance_ = nullptr;
+    wil::unique_hicon bigIcon_, smallIcon_;
     bool fullscreen_ = false;
     bool backdrop_ = false;
     WINDOWPLACEMENT placement_{sizeof(WINDOWPLACEMENT)};

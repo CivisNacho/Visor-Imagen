@@ -28,6 +28,9 @@ public:
     }
 
     float zoom() const { return dispZoom_; }
+    float targetZoom() const { return zoom_; }
+    float minZoom() const;  // rango del control deslizante: del mínimo (o del ajuste, si es menor) a 6400 %
+    static float MaxZoom();
     // Imagen (píxeles de origen) → pantalla (píxeles físicos).
     D2D1_MATRIX_3X2_F transform() const;
 

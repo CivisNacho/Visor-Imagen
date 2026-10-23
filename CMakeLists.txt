@@ -74,7 +74,10 @@ add_executable(Visor WIN32
   src/app/main.cpp
   src/app/App.cpp
   src/app/Window.cpp
+  src/app/Registration.cpp
   src/app/Visor.manifest
+  src/app/Visor.rc
+  src/i18n/Strings.cpp
   src/render/GpuDevice.cpp
   src/render/GpuImage.cpp
   src/render/Renderer.cpp
@@ -127,9 +130,11 @@ target_link_libraries(Visor PRIVATE
 # Proceso aislado: decodificadores de mayor riesgo (parser PSD propio, libheif/libde265 en DLL).
 # Visor.exe nunca carga estas librerías.
 find_package(libheif CONFIG REQUIRED)
+find_package(TIFF REQUIRED)
 set(DECODE_HOST_SOURCES
   src/decode/PsdDecoder.cpp
   src/decode/HeifDecoder.cpp
+  src/decode/TiffDecoder.cpp
   src/decode/ColorManager.cpp
   src/decode/SafeDecode.cpp
   src/pipeline/MappedFile.cpp
@@ -137,10 +142,25 @@ set(DECODE_HOST_SOURCES
 add_executable(VisorDecode WIN32 src/isolation/decode_main.cpp ${DECODE_HOST_SOURCES})
 visor_defaults(VisorDecode)
 set_property(TARGET VisorDecode PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-target_link_libraries(VisorDecode PRIVATE ${TURBOJPEG} lcms2::lcms2 heif WIL::WIL)
+target_link_libraries(VisorDecode PRIVATE ${TURBOJPEG} lcms2::lcms2 heif TIFF::TIFF WIL::WIL)
 add_dependencies(Visor VisorDecode)
 
 # Fuzzers (libFuzzer + AddressSanitizer de MSVC). Preset x64-fuzz, configuración Release.
+# Pruebas de humo (ctest --preset x64): cada imagen se dibuja fuera de pantalla con --dump, sin ventana
+# visible, y el proceso debe terminar bien. Los PNG quedan en build/<arch>/test-dumps para revisarlos.
+enable_testing()
+file(GLOB VISOR_TEST_IMAGES CONFIGURE_DEPENDS
+  ${CMAKE_SOURCE_DIR}/tests/images/*
+  ${CMAKE_SOURCE_DIR}/fuzz/corpus/psd/*
+  ${CMAKE_SOURCE_DIR}/fuzz/corpus/exif/*.jpg)
+add_test(NAME dump_setup COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/test-dumps)
+set_tests_properties(dump_setup PROPERTIES FIXTURES_SETUP dumps)
+foreach(_image ${VISOR_TEST_IMAGES})
+  get_filename_component(_name ${_image} NAME)
+  add_test(NAME dump_${_name} COMMAND Visor --dump ${CMAKE_BINARY_DIR}/test-dumps/${_name}.png ${_image})
+  set_tests_properties(dump_${_name} PROPERTIES FIXTURES_REQUIRED dumps TIMEOUT 60)
+endforeach()
+
 option(VISOR_FUZZ "Compilar los fuzzers" OFF)
 if(VISOR_FUZZ)
   foreach(_fuzz IN ITEMS psd exif)

@@ -80,6 +80,11 @@ public:
     virtual uint32_t maxScaleDenominator() const { return 1; }
     // true si a esa escala entregará planos YUV (vale para todos los fotogramas) en vez de BGRA8.
     virtual bool yuvLayout(uint32_t /*denominator*/, YuvLayout& /*layout*/) { return false; }
+    // Versión reducida que trae el propio archivo (la vista previa MPF de cámaras y móviles), mucho más
+    // barata que decodificar la imagen: mismo encuadre y orientación. false si no hay (tras readInfo).
+    virtual bool embeddedPreview(uint32_t& /*width*/, uint32_t& /*height*/) { return false; }
+    // Decodifica esa vista previa en BGRA8 premultiplicado, al tamaño que dio embeddedPreview().
+    virtual bool decodeEmbeddedPreview(const DecodeTarget& /*target*/, const std::stop_token& /*stop*/) { return false; }
     // Imagen HDR que puede entregarse en PixelFormat::Rgba16F (tras readInfo y yuvLayout).
     virtual bool supportsHdrOutput() const { return false; }
     // `denominator` es una potencia de 2 <= maxScaleDenominator(). En animaciones, el primer fotograma.
@@ -109,3 +114,4 @@ bool SafeReadInfo(IDecoder& decoder, ImageInfo& info);
 bool SafeDecode(IDecoder& decoder, const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop);
 FrameResult SafeDecodeNextFrame(IDecoder& decoder, const DecodeTarget& target, uint32_t& delayMs,
                                 const std::stop_token& stop);
+bool SafeDecodeEmbeddedPreview(IDecoder& decoder, const DecodeTarget& target, const std::stop_token& stop);

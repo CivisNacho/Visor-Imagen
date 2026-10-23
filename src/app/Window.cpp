@@ -27,20 +27,39 @@ void Window::create(HINSTANCE instance, App* app) {
     wc.lpfnWndProc = WndProc;
     wc.hInstance = instance;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    // Icono del recurso 1 (Visor.rc); updateIcons() pone después los del DPI real de la ventana.
+    wc.hIcon = HICON(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED));
+    wc.hIconSm = HICON(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                  GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     wc.lpszClassName = L"VisorWindow";
     RegisterClassExW(&wc);
+    instance_ = instance;
 
     const UINT dpi = GetDpiForSystem();
     // Sin bitmap de redirección: todo el contenido llega por DirectComposition.
     hwnd_ = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, wc.lpszClassName, L"Visor", WS_OVERLAPPEDWINDOW,
-                            CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(1280, int(dpi), 96), MulDiv(800, int(dpi), 96),
+                            CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(960, int(dpi), 96), MulDiv(600, int(dpi), 96),
                             nullptr, nullptr, instance, app);
     THROW_LAST_ERROR_IF_NULL(hwnd_);
+    updateIcons(GetDpiForWindow(hwnd_));
     DragAcceptFiles(hwnd_, TRUE);
     applyBackdrop();
     // Recalcula el área cliente con el marco propio (sin la barra de título estándar).
     SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+void Window::updateIcons(UINT dpi) {
+    const auto load = [&](int metricX, int metricY) {
+        return HICON(LoadImageW(instance_, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetricsForDpi(metricX, dpi),
+                                GetSystemMetricsForDpi(metricY, dpi), LR_DEFAULTCOLOR));
+    };
+    wil::unique_hicon big(load(SM_CXICON, SM_CYICON)), smallIcon(load(SM_CXSMICON, SM_CYSMICON));  // «small» es macro de rpcndr.h
+    if (!big || !smallIcon)
+        return;
+    SendMessageW(hwnd_, WM_SETICON, ICON_BIG, LPARAM(big.get()));
+    SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, LPARAM(smallIcon.get()));
+    bigIcon_ = std::move(big);  // los anteriores se liberan ya sustituidos
+    smallIcon_ = std::move(smallIcon);
 }
 
 void Window::applyBackdrop() {
@@ -60,7 +79,8 @@ Window::Caption Window::caption() const {
     const UINT dpi = GetDpiForWindow(hwnd_);
     RECT client{};
     GetClientRect(hwnd_, &client);
-    Caption result{float(MulDiv(32, int(dpi), 96)), float(client.right - MulDiv(3 * 46, int(dpi), 96))};
+    const float inset = IsZoomed(hwnd_) ? float(FrameThickness(dpi)) : 0.0f;
+    Caption result{inset + float(MulDiv(40, int(dpi), 96)), float(client.right - MulDiv(3 * 46, int(dpi), 96)), inset};
     // Posición real de los botones de DWM, en coordenadas de ventana → de cliente.
     RECT bounds{};
     if (SUCCEEDED(DwmGetWindowAttribute(hwnd_, DWMWA_CAPTION_BUTTON_BOUNDS, &bounds, sizeof(bounds))) &&
@@ -89,8 +109,8 @@ bool Window::frameMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& re
         const LONG top = params->rgrc[0].top;
         DefWindowProcW(hwnd, msg, wp, lp);
         params->rgrc[0].top = top;
-        if (IsZoomed(hwnd))  // maximizada, el borde superior queda fuera de la pantalla
-            params->rgrc[0].top += FrameThickness(dpi);
+        // Maximizada el borde superior queda fuera de la pantalla (ver Caption::inset), pero el área cliente
+        // no se desplaza: si no, DWM deja de reconocer (y de resaltar) sus botones de sistema.
         result = 0;
         return true;
     }

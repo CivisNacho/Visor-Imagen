@@ -21,6 +21,7 @@ struct Scene {
     D2D1_COLOR_F background{};
     std::wstring_view message;
     float top = 0;          // la imagen se dibuja por debajo de esta y (barra de título)
+    float bottom = 0;       // … y por encima de height - bottom (barra inferior)
     // Fundido: la imagen anterior debajo, opaca, y la nueva encima con opacidad `fade` (< 1).
     const GpuImage* fadeFrom = nullptr;
     size_t fadeFrame = 0;

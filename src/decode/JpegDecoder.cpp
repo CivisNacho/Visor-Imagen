@@ -5,8 +5,11 @@
 
 #include <turbojpeg.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <new>
 
 JpegDecoder::JpegDecoder(std::span<const uint8_t> bytes) : bytes_(bytes), handle_(tj3Init(TJINIT_DECOMPRESS)) {
@@ -70,6 +73,67 @@ bool JpegDecoder::readInfo(ImageInfo& info) {
     info.hasAlpha = false;
     info.orientation = orientation_;
     info.format = cmyk_ ? L"JPEG CMYK" : L"JPEG";
+    return true;
+}
+
+bool JpegDecoder::embeddedPreview(uint32_t& width, uint32_t& height) {
+    if (cmyk_)
+        return false;
+    const uint32_t fullWidth = uint32_t(tj3Get(handle_, TJPARAM_JPEGWIDTH));
+    const uint32_t fullHeight = uint32_t(tj3Get(handle_, TJPARAM_JPEGHEIGHT));
+    // La mayor de las vistas previas MPF que sea una reducción del mismo encuadre: algunas cámaras guardan
+    // previas con bandas negras (otra proporción). Las demás imágenes (la segunda vista de un estéreo, el
+    // gain map en grises de los JPEG HDR de iPhone y Android, del mismo encuadre) no sirven.
+    tjhandle probe = tj3Init(TJINIT_DECOMPRESS);
+    if (!probe)
+        return false;
+    const bool grayFull = tj3Get(handle_, TJPARAM_COLORSPACE) == TJCS_GRAY;
+    for (const auto& [image, type] : MpfImages(bytes_)) {
+        if ((type != kMpfLargeThumbnailVga && type != kMpfLargeThumbnailFullHd) ||
+            tj3DecompressHeader(probe, image.data(), image.size()) != 0)
+            continue;
+        const int colorspace = tj3Get(probe, TJPARAM_COLORSPACE);
+        const uint32_t w = uint32_t(std::max(0, tj3Get(probe, TJPARAM_JPEGWIDTH)));
+        const uint32_t h = uint32_t(std::max(0, tj3Get(probe, TJPARAM_JPEGHEIGHT)));
+        const bool sameShape = w > 0 && h > 0 && std::abs(double(w) / h - double(fullWidth) / fullHeight) < 0.01 * double(fullWidth) / fullHeight;
+        if (colorspace == TJCS_CMYK || colorspace == TJCS_YCCK || (colorspace == TJCS_GRAY && !grayFull) || !sameShape || w * 2 > fullWidth ||
+            uint64_t(w) * h <= uint64_t(previewWidth_) * previewHeight_)
+            continue;
+        preview_ = image;
+        previewWidth_ = w;
+        previewHeight_ = h;
+    }
+    tj3Destroy(probe);
+    width = previewWidth_;
+    height = previewHeight_;
+    return !preview_.empty();
+}
+
+bool JpegDecoder::decodeEmbeddedPreview(const DecodeTarget& target, const std::stop_token& stop) {
+    if (preview_.empty() || stop.stop_requested())
+        return false;
+    // Otro handle: el principal conserva la cabecera de la imagen completa.
+    tjhandle handle = tj3Init(TJINIT_DECOMPRESS);
+    if (!handle)
+        return false;
+    const auto release = std::unique_ptr<void, decltype(&tj3Destroy)>(handle, tj3Destroy);
+    if (tj3DecompressHeader(handle, preview_.data(), preview_.size()) != 0 ||
+        uint32_t(tj3Get(handle, TJPARAM_JPEGWIDTH)) != previewWidth_ ||
+        uint32_t(tj3Get(handle, TJPARAM_JPEGHEIGHT)) != previewHeight_)
+        return false;
+    // El color de la principal (la previa rara vez lleva perfil propio y comparte espacio con ella).
+    const auto transform = ColorTransform::Create(icc_, ColorInput::Bgra8);
+    const uint32_t stride = previewWidth_ * 4;
+    const auto decompress = [&](uint8_t* data, uint32_t pitch) {
+        return tj3Decompress8(handle, preview_.data(), preview_.size(), data, int(pitch), TJPF_BGRA) == 0 ||
+               tj3GetErrorCode(handle) == TJERR_WARNING;
+    };
+    if (!transform)
+        return decompress(target.data, target.pitch);
+    std::vector<uint8_t> bgra(size_t(stride) * previewHeight_);
+    if (!decompress(bgra.data(), stride))
+        return false;
+    transform->apply(bgra.data(), stride, target.data, target.pitch, previewWidth_, previewHeight_);
     return true;
 }
 

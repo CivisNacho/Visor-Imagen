@@ -1,5 +1,7 @@
 #include "isolation/DecodeHost.h"
 
+#include "i18n/Strings.h"
+
 #include <wil/result.h>
 
 #include <atomic>
@@ -257,8 +259,9 @@ bool IsolatedDecoder::readInfo(ImageInfo& info) {
     switch (reply.format) {
     case HostFormat::Psd: info.format = L"PSD"; break;
     case HostFormat::Psb: info.format = L"PSB"; break;
-    case HostFormat::PsdThumbnail: info.format = L"PSD (miniatura: sin imagen compuesta)"; break;
+    case HostFormat::PsdThumbnail: info.format = i18n::Text(i18n::S::PsdThumbnail); break;
     case HostFormat::Heic: info.format = L"HEIC"; break;
+    case HostFormat::Tiff: info.format = L"TIFF"; break;
     default: info.format = L"aislado"; break;
     }
     return width_ > 0 && height_ > 0;

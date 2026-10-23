@@ -25,6 +25,14 @@ bool SafeDecode(IDecoder& decoder, const DecodeTarget& target, uint32_t denomina
     }
 }
 
+bool SafeDecodeEmbeddedPreview(IDecoder& decoder, const DecodeTarget& target, const std::stop_token& stop) {
+    __try {
+        return decoder.decodeEmbeddedPreview(target, stop);
+    } __except (InPageFilter(GetExceptionCode())) {
+        return false;
+    }
+}
+
 FrameResult SafeDecodeNextFrame(IDecoder& decoder, const DecodeTarget& target, uint32_t& delayMs,
                                 const std::stop_token& stop) {
     __try {

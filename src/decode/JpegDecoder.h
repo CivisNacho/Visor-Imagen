@@ -18,6 +18,8 @@ public:
     // Escalado en el dominio DCT: 1/8 cuesta una fracción de la decodificación completa.
     uint32_t maxScaleDenominator() const override { return 8; }
     bool decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) override;
+    bool embeddedPreview(uint32_t& width, uint32_t& height) override;
+    bool decodeEmbeddedPreview(const DecodeTarget& target, const std::stop_token& stop) override;
 
 private:
     void scanMarkers();
@@ -29,4 +31,6 @@ private:
     bool adobe_ = false;  // APP14 de Adobe: CMYK almacenado invertido
     uint8_t orientation_ = 1;
     std::vector<uint8_t> icc_;
+    std::span<const uint8_t> preview_;  // vista previa MPF elegida (vacía si no hay)
+    uint32_t previewWidth_ = 0, previewHeight_ = 0;
 };

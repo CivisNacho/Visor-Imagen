@@ -8,10 +8,12 @@
 #include <windowsx.h>
 
 #include "decode/Exif.h"
+#include "i18n/Strings.h"
 #include "isolation/DecodeHost.h"
 #include "pipeline/MappedFile.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <cmath>
 #include <cwctype>
 #include <format>
@@ -24,7 +26,6 @@ constexpr UINT WM_APP_DECODED = WM_APP + 1;
 constexpr UINT WM_APP_FOLDER_CHANGED = WM_APP + 2;
 constexpr UINT_PTR kBenchTimer = 1;
 constexpr UINT_PTR kAnimationTimer = 2;
-constexpr wchar_t kHint[] = L"Arrastra una imagen aquí o pulsa Ctrl+O";
 
 using Clock = std::chrono::steady_clock;
 
@@ -45,14 +46,26 @@ std::wstring FileName(const std::wstring& path) {
     return slash == std::wstring::npos ? path : path.substr(slash + 1);
 }
 
-// Salida del modo --bench: stdout heredado (redirección) y depurador.
+std::string Utf8(std::wstring_view text) {
+    std::string result(size_t(WideCharToMultiByte(CP_UTF8, 0, text.data(), int(text.size()), nullptr, 0, nullptr, nullptr)), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), int(text.size()), result.data(), int(result.size()), nullptr, nullptr);
+    return result;
+}
+
+// Salida del modo --bench (UTF-8): stdout heredado (redirección) y depurador. En una consola, como
+// UTF-16, para que los acentos se vean bien sea cual sea su página de códigos.
 void WriteOutput(const std::string& text) {
+    std::wstring wide(size_t(MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), nullptr, 0)), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), wide.data(), int(wide.size()));
     const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
     if (out && out != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        WriteFile(out, text.data(), DWORD(text.size()), &written, nullptr);
+        DWORD written = 0, mode = 0;
+        if (GetConsoleMode(out, &mode))
+            WriteConsoleW(out, wide.data(), DWORD(wide.size()), &written, nullptr);
+        else
+            WriteFile(out, text.data(), DWORD(text.size()), &written, nullptr);
     }
-    OutputDebugStringA(text.c_str());
+    OutputDebugStringW(wide.c_str());
 }
 
 // La mitad del presupuesto de memoria de vídeo que el sistema concede, entre 256 MB y 2 GB.
@@ -74,30 +87,23 @@ uint64_t CacheBudget(const GpuDevice& gpu) {
     return std::clamp(memory.Budget / 2, kMin, kMax);
 }
 
-constexpr ULONG_PTR kCopyOpenFile = 0x56495352;  // "VISR": WM_COPYDATA con una ruta a abrir
+// Control de zoom: el 100 % está en el centro y el zoom cambia despacio a su alrededor y cada vez más rápido
+// hacia los extremos (exponente cuadrático sobre la escala logarítmica de cada mitad).
+float SliderToZoom(float t, float lo, float hi) {
+    const float u = 2 * t - 1, a = u * u;
+    return u < 0 ? std::pow(lo, a) : std::pow(hi, a);
+}
+
+float ZoomToSlider(float zoom, float lo, float hi) {
+    const float a = zoom < 1 ? std::sqrt(std::clamp(std::log(zoom) / std::log(lo), 0.0f, 1.0f))
+                             : std::sqrt(std::clamp(std::log(zoom) / std::log(hi), 0.0f, 1.0f));
+    return 0.5f + (zoom < 1 ? -a : a) / 2;
+}
+
 constexpr UINT_PTR kChromeTimer = 3;              // ocultar la interfaz / retirar avisos
 constexpr double kFadeSeconds = 0.14;
 // Hasta conocer la memoria de vídeo (al crear el dispositivo, unos 100–200 ms después de empezar).
 constexpr uint64_t kStartupCacheBudget = 512ull << 20;             // fundido entre imágenes, breve
-
-// Instancia única: entrega el archivo a una ventana de Visor ya abierta. false si no hay ninguna
-// (o no respondió), y entonces esta instancia abre su propia ventana.
-bool SendToRunningInstance(const std::wstring& file) {
-    const HWND other = FindWindowW(L"VisorWindow", nullptr);
-    if (!other)
-        return false;
-    std::wstring full(32768, L'\0');
-    const DWORD length = GetFullPathNameW(file.c_str(), DWORD(full.size()), full.data(), nullptr);
-    if (!length || length >= full.size())
-        return false;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(other, &pid);
-    AllowSetForegroundWindow(pid);  // para que la otra ventana pueda pasar al frente
-    COPYDATASTRUCT data{kCopyOpenFile, DWORD((length + 1) * sizeof(wchar_t)), full.data()};
-    DWORD_PTR result = 0;
-    return SendMessageTimeoutW(other, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG, 3000, &result) &&
-           result;
-}
 
 App::FileStamp StampOf(const std::wstring& path) {
     WIN32_FILE_ATTRIBUTE_DATA attributes{};
@@ -116,6 +122,14 @@ std::wstring Widen(const std::string& text) {
     return wide;
 }
 
+// Fecha y hora con el formato regional del usuario (sin segundos).
+std::wstring FormatDateTime(const SYSTEMTIME& time) {
+    wchar_t date[64]{}, clock[64]{};
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &time, nullptr, date, int(std::size(date)), nullptr);
+    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &time, nullptr, clock, int(std::size(clock)));
+    return std::wstring(date) + L" " + clock;
+}
+
 // Reloj de la interfaz, en segundos.
 double Now() {
     static const auto start = Clock::now();
@@ -123,6 +137,8 @@ double Now() {
 }
 
 }  // namespace
+
+static bool ProbeImageSize(const std::wstring& path, float& width, float& height);
 
 int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> args) {
     std::wstring file;
@@ -136,10 +152,8 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
             dumpZoom_ = std::wcstof(args[++i].c_str(), nullptr);  // --dump con un zoom centrado concreto
         } else if (args[i] == L"--progressive") {
             dumpProgressive_ = true;  // --dump tras subir los tiles por el bucle normal (8 por fotograma)
-        } else if (args[i] == L"--new-window") {
-            newWindow_ = true;
         } else if (args[i] == L"--show-ui") {
-            showUi_ = true;  // --dump con la interfaz visible (y las miniaturas cargadas)
+            showUi_ = true;  // --dump con la interfaz visible
         } else if (args[i] == L"--show-info") {
             showUi_ = showInfo_ = true;
         } else if (args[i] == L"--show-help") {
@@ -162,10 +176,6 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
         } else
             file = args[i];
     }
-
-    // Instancia única: si ya hay un Visor abierto, abre allí el archivo y termina.
-    if (!bench_ && !newWindow_ && !file.empty() && SendToRunningInstance(file))
-        return 0;
 
     const auto mark = [&](const char* phase) {
         if (bench_)
@@ -191,6 +201,12 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
     if (showHelp_)
         overlay_.toggleHelp();
     updateLayout();
+    if (dumpPath_.empty() && !bench_ && (showCommand == SW_SHOWNORMAL || showCommand == SW_SHOWDEFAULT)) {
+        float imageW = 0, imageH = 0;
+        if (!file.empty())
+            ProbeImageSize(file, imageW, imageH);
+        placeWindow(imageW, imageH);
+    }
     // Visible ya, con Mica y los botones de sistema; el contenido llega con el dispositivo.
     ShowWindow(window_.hwnd(), bench_ ? SW_SHOWNOACTIVATE : showCommand);
     mark("shown");
@@ -201,7 +217,7 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
     if (!file.empty())
         openFile(file);
     else
-        message_ = kHint;
+        message_ = i18n::Text(i18n::S::Hint);
     mark("open");
     createGraphics(d3d.get());
     mark("graphics");
@@ -319,15 +335,17 @@ void App::updateLayout() {
     if (rc.right <= 0 || rc.bottom <= 0)
         return;
     const Window::Caption caption = window_.caption();
-    overlay_.setTitleBar(caption.height, caption.buttonsLeft);
+    overlay_.setTitleBar(caption.height, caption.buttonsLeft, caption.inset);
     overlay_.setViewport(float(rc.right), float(rc.bottom));
     // La imagen ocupa lo que queda bajo la barra de título (todo, en pantalla completa).
-    const float top = overlay_.contentTop();
-    if (top != contentTop_ || float(rc.right) != layoutWidth_ || float(rc.bottom) != layoutHeight_) {
+    const float top = overlay_.contentTop(), bottom = overlay_.contentBottom();
+    const float width = overlay_.contentWidth();
+    if (top != contentTop_ || bottom != contentBottom_ || width != layoutWidth_ || float(rc.bottom) != layoutHeight_) {
         contentTop_ = top;
-        layoutWidth_ = float(rc.right);
+        contentBottom_ = bottom;
+        layoutWidth_ = width;
         layoutHeight_ = float(rc.bottom);
-        view_.setViewport(float(rc.right), std::max(1.0f, float(rc.bottom) - top));
+        view_.setViewport(width, std::max(1.0f, float(rc.bottom) - top - bottom));
     }
 }
 
@@ -343,7 +361,6 @@ void App::onDeviceLost() {
     scheduler_.reset();
     displayed_.reset();
     fadeFrom_.reset();
-    thumbs_.clear();
     cache_ = std::make_unique<ImageCache>(kStartupCacheBudget);
     renderer_.reset();
     gpu_.reset();
@@ -357,8 +374,6 @@ void App::openFile(const std::wstring& path) {
     errors_.clear();
     noPreview_.clear();
     tooBigToPrefetch_.clear();
-    noThumb_.clear();
-    thumbs_.clear();
     folder_.open(path, window_.hwnd(), WM_APP_FOLDER_CHANGED);
     if (folder_.empty())
         return;
@@ -385,8 +400,8 @@ void App::prewarmIsolation() {
 void App::openDialog() {
     auto dialog = wil::CoCreateInstance<IFileOpenDialog>(CLSID_FileOpenDialog);
     const COMDLG_FILTERSPEC filters[] = {
-        {L"Imágenes", L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.apng;*.gif;*.webp;*.avif;*.jxl;*.heic;*.heif;*.hif;*.psd;*.psb;*.tif;*.tiff;*.bmp;*.dib;*.ico;*.jxr;*.wdp;*.dds"},
-        {L"Todos los archivos", L"*.*"},
+        {i18n::Text(i18n::S::FilterImages), L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.apng;*.gif;*.webp;*.avif;*.jxl;*.heic;*.heif;*.hif;*.psd;*.psb;*.tif;*.tiff;*.bmp;*.dib;*.ico;*.jxr;*.wdp;*.dds"},
+        {i18n::Text(i18n::S::FilterAll), L"*.*"},
     };
     dialog->SetFileTypes(ARRAYSIZE(filters), filters);
     if (FAILED(dialog->Show(window_.hwnd())))
@@ -460,6 +475,81 @@ void App::showCurrent() {
     benchStep();
 }
 
+// Tamaño y posición iniciales, fijados antes de mostrar la ventana (sin saltos): centrada en el área de
+// trabajo y, si se conoce la primera imagen, ajustada a ella (a tamaño real si cabe, como mucho el 60 %).
+void App::placeWindow(float imageW, float imageH) {
+    const HWND hwnd = window_.hwnd();
+    MONITORINFO mi{sizeof(mi)};
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    if (!GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &mi))
+        return;
+    RECT window{}, client{};
+    GetWindowRect(hwnd, &window);
+    GetClientRect(hwnd, &client);
+    int w = window.right - window.left, h = window.bottom - window.top;
+    const float dpi = float(GetDpiForWindow(hwnd)) / 96.0f;
+    const float work[2] = {float(mi.rcWork.right - mi.rcWork.left), float(mi.rcWork.bottom - mi.rcWork.top)};
+    if (imageW >= 1 && imageH >= 1) {
+        const float frameW = float(w - client.right), frameH = float(h - client.bottom);
+        const float chromeH = overlay_.contentTop() + overlay_.contentBottom();
+        // Zona de imagen máxima, y mínima para que la interfaz siga siendo usable.
+        const float maxW = std::max(480 * dpi, work[0] * 0.6f - frameW);
+        const float maxH = std::max(320 * dpi, work[1] * 0.6f - frameH - chromeH);
+        const float scale = std::min({1.0f, maxW / imageW, maxH / imageH});
+        const float areaW = std::max(imageW * scale, 480 * dpi), areaH = std::max(imageH * scale, 320 * dpi - chromeH);
+        w = int(std::lround(areaW + frameW));
+        h = int(std::lround(areaH + frameH + chromeH));
+    }
+    w = std::min(w, int(work[0]));
+    h = std::min(h, int(work[1]));
+    int x = mi.rcWork.left + (int(work[0]) - w) / 2, y = mi.rcWork.top + (int(work[1]) - h) / 2;
+    // Ventanas de Visor ya abiertas: en cascada, como hace Windows, para no tapar exactamente la anterior.
+    const int step = GetSystemMetricsForDpi(SM_CYCAPTION, GetDpiForWindow(hwnd)) + GetSystemMetricsForDpi(SM_CYFRAME, GetDpiForWindow(hwnd));
+    for (bool moved = true; moved;) {
+        moved = false;
+        for (HWND other = nullptr; (other = FindWindowExW(nullptr, other, L"VisorWindow", nullptr));) {
+            RECT r{};
+            if (other == hwnd || !IsWindowVisible(other) || IsIconic(other) || IsZoomed(other) || !GetWindowRect(other, &r))
+                continue;
+            if (std::abs(r.left - x) < step / 2 && std::abs(r.top - y) < step / 2) {
+                x += step;
+                y += step;
+                moved = true;
+            }
+        }
+    }
+    if (x + w > mi.rcWork.right || y + h > mi.rcWork.bottom) {  // se sale: vuelve a empezar la cascada
+        x = mi.rcWork.left + step;
+        y = mi.rcWork.top + step;
+    }
+    SetWindowPos(hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// Tamaño (con la orientación aplicada) de la imagen a abrir, leyendo solo la cabecera. Solo formatos que se
+// decodifican en el propio proceso: los demás no justifican retrasar la aparición de la ventana.
+static bool ProbeImageSize(const std::wstring& path, float& width, float& height) {
+    const std::wstring ext = std::filesystem::path(path).extension().wstring();
+    bool cheap = false;
+    for (const wchar_t* known : {L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".apng", L".gif", L".webp", L".avif", L".jxl"})
+        cheap |= _wcsicmp(ext.c_str(), known) == 0;
+    if (!cheap)
+        return false;
+    try {
+        MappedFile file;
+        auto decoder = file.open(path) ? CreateDecoder(file.bytes(), file.handle()) : nullptr;
+        ImageInfo info;
+        if (!decoder || !SafeReadInfo(*decoder, info) || !info.width || !info.height)
+            return false;
+        const bool swap = info.orientation >= 5;
+        width = float(swap ? info.height : info.width);
+        height = float(swap ? info.width : info.height);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 void App::scheduleJobs() {
     std::vector<DecodeJob> jobs;
     std::vector<std::wstring> keep{currentPath_};
@@ -491,38 +581,14 @@ void App::scheduleJobs() {
                 jobs.push_back({path, DecodeKind::Full, priority++, 0, 0, true});
         }
     }
-    // Miniaturas de la tira (y un margen), por detrás de todo lo demás.
-    if (currentDone && folder_.size() > 1) {
-        const ptrdiff_t reach = ptrdiff_t(overlay_.stripCapacity() / 2) + 2;
-        for (ptrdiff_t d = 0; d <= reach; ++d) {
-            for (const ptrdiff_t i : {ptrdiff_t(folder_.index()) + d, ptrdiff_t(folder_.index()) - d}) {
-                if (i < 0 || i >= ptrdiff_t(folder_.size()) || (d == 0 && i != ptrdiff_t(folder_.index())))
-                    continue;
-                const std::wstring& path = folder_.at(size_t(i));
-                if (!cache_->full(path) && !thumbs_.contains(path) && !noThumb_.contains(path) && !errors_.contains(path))
-                    jobs.push_back({path, DecodeKind::Thumbnail, 100 + int(d)});
-            }
-        }
-    }
     cache_->setProtected(std::move(keep));
     scheduler_->setJobs(std::move(jobs));
 }
 
 void App::onDecoded() {
     for (auto& out : scheduler_->takeResults()) {
-        if (out.info.hdr && out.hdrMode != display_.hdr && out.kind != DecodeKind::Thumbnail)
+        if (out.info.hdr && out.hdrMode != display_.hdr)
             continue;  // decodificada para la otra pantalla: se vuelve a pedir
-        if (out.kind == DecodeKind::Thumbnail) {
-            try {
-                if (out.skipped || !out.error.empty() || out.frames.empty())
-                    noThumb_.insert(out.path);
-                else
-                    thumbs_[out.path] = std::make_shared<GpuImage>(*gpu_, out.frames, out.info);
-            } catch (...) {
-                noThumb_.insert(out.path);
-            }
-            continue;
-        }
         if (out.kind == DecodeKind::Preview && (out.skipped || !out.error.empty())) {
             // Un fallo de la vista previa no importa: la decodificación completa decide.
             noPreview_.insert(out.path);
@@ -549,16 +615,8 @@ void App::onDecoded() {
                                             MsSince(uploadStart), MsSince(openStart_));
         } catch (...) {
             if (out.kind == DecodeKind::Full)
-                errors_[out.path] = L"No se pudo subir la imagen a la GPU.";
+                errors_[out.path] = i18n::Text(i18n::S::UploadFailed);
         }
-    }
-    // Las miniaturas lejanas se descartan (cada una son ~0,3 MB de VRAM).
-    if (thumbs_.size() > 400) {
-        std::unordered_set<std::wstring> window;
-        const size_t index = folder_.index();
-        for (size_t i = index > 100 ? index - 100 : 0; i < std::min(folder_.size(), index + 100); ++i)
-            window.insert(folder_.at(i));
-        std::erase_if(thumbs_, [&](const auto& entry) { return !window.contains(entry.first); });
     }
     showCurrent();
 }
@@ -568,7 +626,6 @@ void App::onFolderChanged() {
     errors_.clear();
     noPreview_.clear();
     tooBigToPrefetch_.clear();
-    noThumb_.clear();
     // Imágenes modificadas en disco desde que se decodificaron: fuera de la caché para recargarlas.
     for (auto it = stamps_.begin(); it != stamps_.end();) {
         if (StampOf(it->first) == it->second) {
@@ -576,7 +633,6 @@ void App::onFolderChanged() {
             continue;
         }
         cache_->remove(it->first);
-        thumbs_.erase(it->first);
         if (it->first == viewPath_)
             viewPath_.clear();  // puede cambiar de tamaño: se reajusta la vista
         if (it->first == infoPath_)
@@ -586,7 +642,7 @@ void App::onFolderChanged() {
     if (folder_.empty()) {
         currentPath_.clear();
         displayed_.reset();
-        message_ = kHint;
+        message_ = i18n::Text(i18n::S::Hint);
         updateTitle();
         render();
         return;
@@ -605,6 +661,7 @@ void App::render() {
     if (fadeFrom_ && !fading(now))
         fadeFrom_.reset();
     prepareOverlay(now);
+    updateLayout();  // el panel de información desliza: la imagen cede su espacio fotograma a fotograma
     bool ok = false;
     try {
         ok = renderer_->render(makeScene(now));
@@ -634,30 +691,16 @@ void App::prepareOverlay(double now) {
     m.hasImage = !currentPath_.empty();
     m.fullscreen = window_.isFullscreen();
     m.title = FileName(currentPath_);
-    m.subtitle = describe();
+    m.details = describe(true, false);
+    m.zoom = describe(false, true);
     m.loading = !currentPath_.empty() && !errors_.contains(currentPath_) &&
                 (displayedPath_ != currentPath_ || displayedIsPreview_);
 
-    // Tira: la actual en el centro y tantas vecinas como quepan.
-    m.strip.clear();
-    if (folder_.size() > 1) {
-        const ptrdiff_t half = ptrdiff_t(overlay_.stripCapacity() / 2);
-        const ptrdiff_t index = ptrdiff_t(folder_.index());
-        for (ptrdiff_t i = std::max<ptrdiff_t>(0, index - half); i <= std::min(ptrdiff_t(folder_.size()) - 1, index + half); ++i) {
-            const std::wstring& path = folder_.at(size_t(i));
-            ThumbnailSlot slot;
-            slot.index = size_t(i);
-            slot.current = i == index;
-            const auto thumb = thumbs_.find(path);
-            if (thumb != thumbs_.end())
-                slot.image = thumb->second.get();
-            else if (path == displayedPath_ && displayed_)
-                slot.image = displayed_.get();
-            else if (const auto full = cache_->full(path))
-                slot.image = full.get();
-            m.strip.push_back(slot);
-        }
-    }
+    // Control de zoom: 100 % en el centro.
+    m.zoomT = ZoomToSlider(view_.targetZoom(), view_.minZoom(), ViewState::MaxZoom());
+    m.zoom100T = 0.5f;
+    m.canNavigate[0] = folder_.index() > 0;
+    m.canNavigate[1] = folder_.index() + 1 < folder_.size();
 
     if (overlay_.infoVisible()) {
         if (infoPath_ != currentPath_ || (displayed_ && displayedPath_ == currentPath_ && infoRows_.size() < 3))
@@ -674,9 +717,9 @@ void App::buildInfo() {
     if (currentPath_.empty())
         return;
     auto& rows = infoRows_;
-    rows.emplace_back(L"Archivo", FileName(currentPath_));
+    rows.emplace_back(i18n::Text(i18n::S::RowFile), FileName(currentPath_));
     if (!folder_.empty())
-        rows.emplace_back(L"Posición", std::format(L"{} de {}", folder_.index() + 1, folder_.size()));
+        rows.emplace_back(i18n::Text(i18n::S::RowPosition), i18n::Format(i18n::S::PositionOf, folder_.index() + 1, folder_.size()));
     if (displayed_ && displayedPath_ == currentPath_) {
         const auto& info = displayed_->info();
         const bool swap = info.orientation >= 5;
@@ -685,21 +728,20 @@ void App::buildInfo() {
         if (info.hdr)
             format += L" · HDR → SDR";
         if (displayed_->frameCount() > 1)
-            format += std::format(L" · {} fotogramas", displayed_->frameCount());
+            format += L" · " + i18n::Format(i18n::S::Frames, displayed_->frameCount());
         if (displayed_->tiled())
-            format += L" · teselada";
-        rows.emplace_back(L"Formato", format);
-        rows.emplace_back(L"Dimensiones", std::format(L"{} × {} px ({:.1f} MP)", w, h, double(w) * h / 1e6));
+            format += std::wstring(L" · ") + i18n::Text(i18n::S::Tiled);
+        rows.emplace_back(i18n::Text(i18n::S::RowFormat), format);
+        rows.emplace_back(i18n::Text(i18n::S::RowDimensions), std::format(L"{} × {} px ({:.1f} MP)", w, h, double(w) * h / 1e6));
     }
     WIN32_FILE_ATTRIBUTE_DATA attributes{};
     if (GetFileAttributesExW(currentPath_.c_str(), GetFileExInfoStandard, &attributes)) {
         const double bytes = double((uint64_t(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow);
-        rows.emplace_back(L"Tamaño", bytes >= 1 << 20 ? std::format(L"{:.1f} MB", bytes / (1 << 20))
+        rows.emplace_back(i18n::Text(i18n::S::RowSize), bytes >= 1 << 20 ? std::format(L"{:.1f} MB", bytes / (1 << 20))
                                                        : std::format(L"{:.0f} KB", bytes / 1024));
         SYSTEMTIME utc{}, local{};
         if (FileTimeToSystemTime(&attributes.ftLastWriteTime, &utc) && SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local))
-            rows.emplace_back(L"Modificado", std::format(L"{:02}/{:02}/{} {:02}:{:02}", local.wDay, local.wMonth, local.wYear,
-                                                         local.wHour, local.wMinute));
+            rows.emplace_back(i18n::Text(i18n::S::RowModified), FormatDateTime(local));
     }
 
     MappedFile file;
@@ -710,11 +752,11 @@ void App::buildInfo() {
     if (!exif.make.empty() && exif.model.rfind(exif.make, 0) != 0)
         camera = exif.make + " " + exif.model;
     if (!camera.empty())
-        rows.emplace_back(L"Cámara", Widen(camera));
+        rows.emplace_back(i18n::Text(i18n::S::RowCamera), Widen(camera));
     if (!exif.lens.empty())
-        rows.emplace_back(L"Objetivo", Widen(exif.lens));
+        rows.emplace_back(i18n::Text(i18n::S::RowLens), Widen(exif.lens));
     if (exif.dateTaken.size() >= 16)  // "AAAA:MM:DD HH:MM:SS"
-        rows.emplace_back(L"Fecha de captura", Widen(exif.dateTaken.substr(8, 2) + "/" + exif.dateTaken.substr(5, 2) + "/" +
+        rows.emplace_back(i18n::Text(i18n::S::RowDateTaken),Widen(exif.dateTaken.substr(8, 2) + "/" + exif.dateTaken.substr(5, 2) + "/" +
                                                      exif.dateTaken.substr(0, 4) + " " + exif.dateTaken.substr(11, 5)));
     std::wstring exposure;
     if (exif.exposure > 0)
@@ -724,28 +766,32 @@ void App::buildInfo() {
     if (exif.iso > 0)
         exposure += std::format(L"{}ISO {}", exposure.empty() ? L"" : L" · ", exif.iso);
     if (!exposure.empty())
-        rows.emplace_back(L"Exposición", exposure);
+        rows.emplace_back(i18n::Text(i18n::S::RowExposure), exposure);
     if (exif.focal > 0)
-        rows.emplace_back(L"Distancia focal", std::format(L"{:g} mm", exif.focal));
+        rows.emplace_back(i18n::Text(i18n::S::RowFocal),std::format(L"{:g} mm", exif.focal));
 }
 
 void App::performAction(const Overlay::Hit& hit) {
     switch (hit.action) {
     case UiAction::Previous: navigate(-1); break;
     case UiAction::Next: navigate(+1); break;
-    case UiAction::RotateLeft: view_.rotate(-1); viewChanged(); break;
     case UiAction::RotateRight: view_.rotate(1); viewChanged(); break;
     case UiAction::FitToggle: view_.toggleFitActual(); viewChanged(); break;
-    case UiAction::Delete: deleteCurrent(); break;
     case UiAction::Info: overlay_.toggleInfo(); render(); break;
-    case UiAction::Help: overlay_.toggleHelp(); render(); break;
     case UiAction::Fullscreen: window_.toggleFullscreen(); render(); break;
-    case UiAction::Thumbnail:
-        direction_ = hit.index < folder_.index() ? -1 : 1;
-        navigateTo(hit.index);
-        break;
+    case UiAction::ZoomSlider:
     case UiAction::None: break;
     }
+}
+
+// Arrastre del control de zoom: la posición del ratón fija el zoom (con imán en el 100 %).
+void App::dragZoomSlider(float x) {
+    const float lo = view_.minZoom(), hi = ViewState::MaxZoom();
+    float t = overlay_.zoomFraction(x);
+    if (std::abs(t - 0.5f) < 0.015f)
+        t = 0.5f;
+    view_.zoomCentered(SliderToZoom(t, lo, hi) / view_.targetZoom());
+    viewChanged();
 }
 
 // A la papelera (recuperable). Sin FOF_NOCONFIRMATION: si la unidad no tiene papelera, Windows
@@ -764,13 +810,12 @@ void App::deleteCurrent() {
                     SUCCEEDED(operation->GetAnyOperationsAborted(&aborted)) && !aborted &&
                     GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
     if (!ok) {
-        overlay_.showToast(L"No se pudo enviar a la papelera", Now());
+        overlay_.showToast(i18n::Text(i18n::S::TrashFailed), Now());
         render();
         return;
     }
-    overlay_.showToast(std::format(L"«{}» enviado a la papelera", FileName(path)), Now());
+    overlay_.showToast(i18n::Format(i18n::S::Trashed, FileName(path)), Now());
     cache_->remove(path);
-    thumbs_.erase(path);
     stamps_.erase(path);
     onFolderChanged();  // la siguiente ocupa su lugar
 }
@@ -786,6 +831,7 @@ Scene App::makeScene(double now) const {
     scene.transform = view_.transform() * offset;
     scene.zoom = view_.zoom();
     scene.top = contentTop_;
+    scene.bottom = contentBottom_;
     if (displayed_ && displayed_->hdrPixels())
         scene.contentPeakNits = displayed_->info().peakNits;
     if (fadeFrom_ && fading(now)) {
@@ -821,31 +867,36 @@ void App::viewChanged() {
     updateTitle();
 }
 
-std::wstring App::describe() const {
+// details: «JPEG · 3840×2400»; view: «40 %». Sin argumentos, todo junto (título de la ventana).
+std::wstring App::describe(bool details, bool view) const {
     if (currentPath_.empty())
         return {};
     std::wstring text;
-    if (displayed_ && displayedPath_ == currentPath_) {
-        const auto& info = displayed_->info();
-        // Dimensiones tal como se ven, con la orientación EXIF aplicada.
-        const bool swap = info.orientation >= 5;
-        text = std::format(L"{} · {}×{}", info.format, swap ? info.height : info.width, swap ? info.width : info.height);
-        if (info.hdr)
-            text += L" · HDR→SDR";
-        if (displayed_->frameCount() > 1)
-            text += std::format(L" · {} fotogramas{}", displayed_->frameCount(),
-                                info.truncatedAnimation ? L" (recortada por memoria)" : L"");
-    } else if (const auto error = errors_.find(currentPath_); error != errors_.end()) {
-        text = error->second;
+    const auto add = [&](const std::wstring& part) { text += text.empty() ? part : L" · " + part; };
+    const bool ready = displayed_ && displayedPath_ == currentPath_;
+    if (details) {
+        if (ready) {
+            const auto& info = displayed_->info();
+            // Dimensiones tal como se ven, con la orientación EXIF aplicada.
+            const bool swap = info.orientation >= 5;
+            add(std::format(L"{} · {}×{}", info.format, swap ? info.height : info.width, swap ? info.width : info.height));
+            if (info.hdr)
+                add(L"HDR→SDR");
+            if (displayed_->frameCount() > 1)
+                add(i18n::Format(info.truncatedAnimation ? i18n::S::FramesCut : i18n::S::Frames, displayed_->frameCount()));
+        } else if (const auto error = errors_.find(currentPath_); error != errors_.end()) {
+            add(error->second);
+        }
     }
-    if (!folder_.empty())
-        text += std::format(L"{}{}/{}", text.empty() ? L"" : L" · ", folder_.index() + 1, folder_.size());
-    if (displayed_ && displayedPath_ == currentPath_) {
-        text += std::format(L" · {:.0f} %", view_.zoom() * 100.0f);
-        if (displayedIsPreview_)
-            text += errors_.contains(currentPath_) ? L" (solo vista reducida)" : L" (cargando…)";
-    } else if (!errors_.contains(currentPath_)) {
-        text += L" · cargando…";
+    if (view) {
+        if (ready) {
+            std::wstring zoom = std::format(L"{:.0f} %", view_.zoom() * 100.0f);
+            if (displayedIsPreview_)
+                zoom += std::wstring(L" (") + i18n::Text(errors_.contains(currentPath_) ? i18n::S::ReducedView : i18n::S::Loading) + L")";
+            add(zoom);
+        } else if (!errors_.contains(currentPath_)) {
+            add(i18n::Text(i18n::S::Loading));
+        }
     }
     return text;
 }
@@ -854,13 +905,6 @@ void App::updateTitle() {
     const std::wstring title =
         currentPath_.empty() ? L"Visor" : std::format(L"{} — {} — Visor", FileName(currentPath_), describe());
     SetWindowTextW(window_.hwnd(), title.c_str());
-}
-
-bool App::stripReady() const {
-    return std::ranges::all_of(overlayModel_.strip, [&](const ThumbnailSlot& slot) {
-        const std::wstring& path = folder_.at(slot.index);
-        return slot.image || noThumb_.contains(path) || errors_.contains(path);
-    });
 }
 
 // --bench: tiempo hasta la vista previa y hasta la imagen completa, y después
@@ -905,12 +949,11 @@ void App::benchStep() {
                 benchProcessMs_ = MsSinceProcessStart();
                 benchPhase_ = 1;
                 const auto& info = displayed_->info();
-                const std::wstring format = info.format;
                 benchDetail_ += std::format("format={} frames={} orientation={} size={}x{}; ",
-                                            std::string(format.begin(), format.end()), displayed_->frameCount(),
+                                            Utf8(info.format), displayed_->frameCount(),
                                             info.orientation, info.width, info.height);
                 if (!dumpPath_.empty())
-                    benchPhase_ = 7;  // volcado (con la interfaz, tras cargar las miniaturas)
+                    benchPhase_ = 7;  // volcado
             }
         }
         if (benchPhase_ == 0 && errors_.contains(currentPath_)) {
@@ -918,16 +961,13 @@ void App::benchStep() {
             if (!cache_->preview(currentPath_) && !noPreview_.contains(currentPath_))
                 return;
             const std::wstring& error = errors_[currentPath_];
-            benchDetail_ += "error=" + std::string(error.begin(), error.end());
+            benchDetail_ += "error=" + Utf8(error);
             if (displayed_ && displayedPath_ == currentPath_ && !dumpPath_.empty())
                 benchDetail_ += renderer_->renderToFile(makeScene(Now()), dumpPath_) ? "; dump=preview" : "; dump=error " + renderer_->lastDumpError;
             return finish(-1);
         }
     }
     if (benchPhase_ == 7) {
-        prepareOverlay(Now());
-        if (showUi_ && !stripReady())
-            return;  // se vuelve a intentar al llegar cada miniatura
         benchPhase_ = 1;
         if (dumpZoom_ > 0)
             view_.setZoomImmediately(dumpZoom_);
@@ -1019,6 +1059,7 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (renderer_)
             renderer_->setDpi(HIWORD(wp));
         overlay_.setDpi(HIWORD(wp));
+        window_.updateIcons(HIWORD(wp));
         SetWindowPos(hwnd, nullptr, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
@@ -1043,6 +1084,12 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN: {
         // Un clic en la interfaz (botón o miniatura) no empieza un arrastre.
         const Overlay::Hit hit = overlay_.hitTest({float(GET_X_LPARAM(lp)), float(GET_Y_LPARAM(lp))});
+        if (hit.action == UiAction::ZoomSlider) {
+            SetCapture(hwnd);
+            sliderDragging_ = true;
+            dragZoomSlider(float(GET_X_LPARAM(lp)));
+            return 0;
+        }
         if (hit.action != UiAction::None) {
             performAction(hit);
             return 0;
@@ -1060,7 +1107,9 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             trackingMouse_ = TrackMouseEvent(&track);
         }
         const bool changed = overlay_.onMouseMove({float(p.x), float(p.y)}, Now());
-        if (dragging_) {
+        if (sliderDragging_) {
+            dragZoomSlider(float(p.x));
+        } else if (dragging_) {
             view_.pan(float(p.x - lastMouse_.x), float(p.y - lastMouse_.y));
             lastMouse_ = p;
             render();
@@ -1089,12 +1138,18 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_CAPTURECHANGED:
-        dragging_ = false;
+        dragging_ = sliderDragging_ = false;
         return 0;
 
     case WM_LBUTTONDBLCLK: {
         // El segundo clic de un doble clic sobre un botón cuenta como otra pulsación.
         const Overlay::Hit hit = overlay_.hitTest({float(GET_X_LPARAM(lp)), float(GET_Y_LPARAM(lp))});
+        if (hit.action == UiAction::ZoomSlider) {
+            SetCapture(hwnd);
+            sliderDragging_ = true;
+            dragZoomSlider(float(GET_X_LPARAM(lp)));
+            return 0;
+        }
         if (hit.action != UiAction::None) {
             performAction(hit);
             return 0;
@@ -1110,7 +1165,6 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_KEYDOWN: {
         const bool ctrl = GetKeyState(VK_CONTROL) < 0;
-        const bool shift = GetKeyState(VK_SHIFT) < 0;
         switch (wp) {
         case VK_RIGHT:
         case VK_NEXT:
@@ -1136,7 +1190,7 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 openDialog();
             break;
         case 'R':
-            view_.rotate(shift ? -1 : 1);
+            view_.rotate(1);
             viewChanged();
             break;
         case '0':
@@ -1187,21 +1241,6 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         return 0;
-    }
-
-    case WM_COPYDATA: {
-        // Otra instancia de Visor nos pasa un archivo (instancia única). Las ventanas de prueba no aceptan.
-        const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lp);
-        if (bench_ || !data || data->dwData != kCopyOpenFile || data->cbData < sizeof(wchar_t) ||
-            data->cbData % sizeof(wchar_t))
-            return FALSE;
-        std::wstring path(static_cast<const wchar_t*>(data->lpData), data->cbData / sizeof(wchar_t));
-        path.erase(std::find(path.begin(), path.end(), L'\0'), path.end());
-        openFile(path);
-        if (IsIconic(hwnd))
-            ShowWindow(hwnd, SW_RESTORE);
-        SetForegroundWindow(hwnd);
-        return TRUE;
     }
 
     case WM_DROPFILES: {

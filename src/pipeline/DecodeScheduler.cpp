@@ -1,5 +1,6 @@
 #include "pipeline/DecodeScheduler.h"
 
+#include "i18n/Strings.h"
 #include "pipeline/MappedFile.h"
 
 #include <wil/com.h>
@@ -143,14 +144,14 @@ void DecodeFrames(const GpuFuture& gpu, IDecoder& decoder, const std::optional<Y
         }
         FrameWriter writer(gpu, out.info.width, out.info.height, yuv, format);
         if (!writer.ok()) {
-            out.error = L"No se pudo mapear la textura.";
+            out.error = i18n::Text(i18n::S::MapFailed);
             return;
         }
         uint32_t delayMs = 0;
         const FrameResult result = SafeDecodeNextFrame(decoder, writer.target(), delayMs, stop);
         if (result != FrameResult::Frame) {
             if (out.frames.empty())
-                out.error = L"No se pudo decodificar la imagen.";
+                out.error = i18n::Text(i18n::S::DecodeFailed);
             return;
         }
         out.frames.push_back(writer.take());
@@ -158,67 +159,6 @@ void DecodeFrames(const GpuFuture& gpu, IDecoder& decoder, const std::optional<Y
         if (stop.stop_requested())
             return;
     }
-}
-
-constexpr uint32_t kThumbnailSize = 256;
-constexpr uint64_t kMaxThumbnailSourcePixels = 64'000'000;
-
-// Miniatura: decodifica a la menor escala que aún cubre kThumbnailSize (en RAM, no en la textura,
-// porque hay que leerla para reducirla), promedia por áreas a ≤ 256 px y la deja en una staging.
-void MakeThumbnail(const GpuFuture& gpuFuture, IDecoder& decoder, DecodeOutput& out, const std::stop_token& stop) {
-    uint32_t denominator = 1;
-    while (denominator * 2 <= decoder.maxScaleDenominator() && !out.info.animated &&
-           ScaledSize(out.info.width, denominator * 2) >= kThumbnailSize &&
-           ScaledSize(out.info.height, denominator * 2) >= kThumbnailSize)
-        denominator *= 2;
-    const uint32_t sw = ScaledSize(out.info.width, denominator), sh = ScaledSize(out.info.height, denominator);
-    if (uint64_t(sw) * sh > kMaxThumbnailSourcePixels) {
-        out.skipped = true;  // gigante sin decodificación reducida: la tira muestra un hueco
-        return;
-    }
-    std::vector<uint8_t> pixels(size_t(sw) * sh * 4);
-    const DecodeTarget source{pixels.data(), sw * 4};
-    uint32_t delay = 0;
-    const bool ok = out.info.animated ? SafeDecodeNextFrame(decoder, source, delay, stop) == FrameResult::Frame
-                                      : SafeDecode(decoder, source, denominator, stop);
-    if (!ok) {
-        out.error = L"Sin miniatura.";
-        return;
-    }
-
-    const GpuDevice& gpu = *gpuFuture.get();  // al arrancar, espera a que exista el dispositivo
-    const float fit = std::min(1.0f, float(kThumbnailSize) / float(std::max(sw, sh)));
-    const uint32_t tw = std::max(1u, uint32_t(sw * fit + 0.5f)), th = std::max(1u, uint32_t(sh * fit + 0.5f));
-    StagingFrame frame;
-    frame.width = tw;
-    frame.height = th;
-    frame.planes.push_back(gpu.createStaging(tw, th));
-    uint32_t pitch = 0;
-    auto* data = static_cast<uint8_t*>(gpu.map(frame.planes[0], pitch));
-    if (!data) {
-        out.error = L"Sin miniatura.";
-        return;
-    }
-    auto unmap = wil::scope_exit([&] { gpu.unmap(frame.planes[0]); });
-    std::vector<uint8_t> row(size_t(tw) * 4);
-    for (uint32_t y = 0; y < th; ++y) {
-        const uint32_t y0 = y * sh / th, y1 = std::max(y0 + 1, (y + 1) * sh / th);
-        for (uint32_t x = 0; x < tw; ++x) {
-            const uint32_t x0 = x * sw / tw, x1 = std::max(x0 + 1, (x + 1) * sw / tw);
-            uint32_t sum[4] = {};
-            for (uint32_t sy = y0; sy < y1; ++sy) {
-                const uint8_t* p = pixels.data() + (size_t(sy) * sw + x0) * 4;
-                for (uint32_t sx = x0; sx < x1; ++sx, p += 4)
-                    sum[0] += p[0], sum[1] += p[1], sum[2] += p[2], sum[3] += p[3];
-            }
-            const uint32_t n = (x1 - x0) * (y1 - y0);
-            for (int c = 0; c < 4; ++c)
-                row[size_t(x) * 4 + c] = uint8_t((sum[c] + n / 2) / n);
-        }
-        std::memcpy(data + size_t(y) * pitch, row.data(), row.size());
-    }
-    unmap.reset();
-    out.frames.push_back(std::move(frame));
 }
 
 // Archivo → decodificador → textura staging mapeada. Se ejecuta en un hilo de trabajo.
@@ -232,15 +172,22 @@ DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, con
         MappedFile file;
         auto decoder = file.open(job.path) ? CreateDecoder(file.bytes(), file.handle()) : nullptr;
         if (!file.bytes().data()) {
-            out.error = L"No se pudo abrir el archivo.";
+            out.error = i18n::Text(i18n::S::OpenFailed);
         } else if (!decoder) {
-            out.error = L"Formato no soportado todavía.";
+            out.error = i18n::Text(i18n::S::Unsupported);
         } else if (job.kind == DecodeKind::Preview && decoder->maxScaleDenominator() < 4) {
             out.skipped = true;  // el formato no escala: ni siquiera se lee la cabecera
         } else if (!SafeReadInfo(*decoder, out.info)) {
-            out.error = L"El archivo está dañado o usa una variante no soportada.";
-        } else if (job.kind == DecodeKind::Thumbnail) {
-            MakeThumbnail(gpu, *decoder, out, stop);
+            out.error = i18n::Text(i18n::S::Corrupt);
+        } else if (uint32_t pw = 0, ph = 0; job.kind == DecodeKind::Preview && !out.info.animated &&
+                                            (out.info.width > job.minWidth || out.info.height > job.minHeight) &&
+                                            decoder->embeddedPreview(pw, ph)) {
+            // Vista previa que trae el archivo (MPF): unos milisegundos frente a cientos de la imagen.
+            FrameWriter writer(gpu, pw, ph, std::nullopt);
+            if (writer.ok() && SafeDecodeEmbeddedPreview(*decoder, writer.target(), stop))
+                out.frames.push_back(writer.take());
+            else
+                out.skipped = true;  // decide la completa
         } else {
             uint32_t denominator = 1;
             if (job.kind == DecodeKind::Preview && out.info.animated) {
@@ -270,16 +217,16 @@ DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, con
                 yuv->hdrOutput = hdr;
             if (out.skipped) {
             } else if (huge && (job.kind == DecodeKind::Preview || out.info.animated)) {
-                out.error = L"Imagen demasiado grande para esta vista.";
+                out.error = i18n::Text(i18n::S::TooLargeView);
             } else if (huge && job.prefetch) {
                 out.skipped = true;  // ~1 GB por imagen: no se precarga
             } else if (huge && uint64_t(width) * height > kMaxTiledPixels) {
-                out.error = L"Imagen de más de 1 gigapíxel: no se puede abrir.";
+                out.error = i18n::Text(i18n::S::Gigapixel);
             } else if (huge) {
                 // Teselada: se decodifica en RAM y la GPU recibe solo la vista general y los tiles visibles.
                 auto pyramid = TilePyramid::Allocate(width, height);
                 if (!pyramid) {
-                    out.error = L"No hay memoria suficiente para esta imagen.";
+                    out.error = i18n::Text(i18n::S::OutOfMemory);
                 } else {
                     DecodeTarget target{pyramid->base(), uint32_t(pyramid->pitch())};
                     target.section = pyramid->section();
@@ -287,7 +234,7 @@ DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, con
                         pyramid->buildLevels();
                         out.tiled = std::move(pyramid);
                     } else {
-                        out.error = L"No se pudo decodificar la imagen.";
+                        out.error = i18n::Text(i18n::S::DecodeFailed);
                     }
                 }
             } else if (out.info.animated) {
@@ -297,11 +244,11 @@ DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, con
                 if (writer.ok() && SafeDecode(*decoder, writer.target(), denominator, stop))
                     out.frames.push_back(writer.take());
                 else
-                    out.error = L"No se pudo decodificar la imagen.";
+                    out.error = i18n::Text(i18n::S::DecodeFailed);
             }
         }
     } catch (...) {
-        out.error = L"Error interno al cargar la imagen.";
+        out.error = i18n::Text(i18n::S::InternalError);
     }
     if (!out.error.empty()) {
         out.frames.clear();

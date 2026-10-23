@@ -19,6 +19,11 @@
     "libjxl",
     "libspng",
     "libwebp",
+    {
+      "name": "tiff",
+      "default-features": false,
+      "features": ["jpeg", "zip"]
+    },
     "wil"
   ],
   "builtin-baseline": "67972e92edd181d433927b42d8ab4bfa52ac164a"

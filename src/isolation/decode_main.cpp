@@ -3,6 +3,7 @@
 // No abre rutas: el archivo y la memoria de salida llegan como handles duplicados por el visor.
 #include "decode/HeifDecoder.h"
 #include "decode/PsdDecoder.h"
+#include "decode/TiffDecoder.h"
 #include "isolation/Protocol.h"
 #include "pipeline/MappedFile.h"
 
@@ -41,6 +42,9 @@ std::unique_ptr<Session> Open(HANDLE file, HostReply& reply) {
         auto decoder = std::make_unique<PsdDecoder>(bytes);
         psd = decoder.get();
         session->decoder = std::move(decoder);
+    } else if (TiffDecoder::Probe(bytes)) {
+        session->decoder = std::make_unique<TiffDecoder>(bytes);
+        session->format = HostFormat::Tiff;
     } else {
         session->decoder = std::make_unique<HeifDecoder>(bytes);
         session->format = HostFormat::Heic;

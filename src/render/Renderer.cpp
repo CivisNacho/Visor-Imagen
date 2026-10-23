@@ -400,9 +400,10 @@ void Renderer::draw(const Scene& scene) {
     const auto bounds = [](const GpuImage* image) {
         return D2D1::RectF(0.0f, 0.0f, float(image->width()), float(image->height()));
     };
-    const bool clipped = scene.top > 0 && (scene.image || scene.fadeFrom);
-    if (clipped)  // la barra de título queda libre (Mica)
-        dc->PushAxisAlignedClip(D2D1::RectF(0, scene.top, float(width_), float(height_)), D2D1_ANTIALIAS_MODE_ALIASED);
+    const bool clipped = (scene.top > 0 || scene.bottom > 0) && (scene.image || scene.fadeFrom);
+    if (clipped)  // las barras superior e inferior quedan libres (Mica)
+        dc->PushAxisAlignedClip(D2D1::RectF(0, scene.top, float(width_), float(height_) - scene.bottom),
+                                D2D1_ANTIALIAS_MODE_ALIASED);
 
     const bool fading = scene.fadeFrom && scene.image && scene.fade < 1.0f;
     if (fading) {
@@ -457,7 +458,7 @@ void Renderer::draw(const Scene& scene) {
     if (!scene.message.empty()) {
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
         dc->DrawText(scene.message.data(), UINT32(scene.message.size()), textFormat_.get(),
-                     D2D1::RectF(0.0f, scene.top, float(width_), float(height_)), textBrush_.get());
+                     D2D1::RectF(0.0f, scene.top, float(width_), float(height_) - scene.bottom), textBrush_.get());
     }
 
     if (scene.overlay && scene.overlayModel)

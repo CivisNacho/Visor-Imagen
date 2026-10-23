@@ -76,6 +76,14 @@ void ViewState::toggleFitActual() {
         fit();
 }
 
+float ViewState::minZoom() const {
+    return std::min(kMinZoom, fitZoom());
+}
+
+float ViewState::MaxZoom() {
+    return kMaxZoom;
+}
+
 void ViewState::zoomAt(float factor, D2D1_POINT_2F p) {
     const float newZoom = std::clamp(zoom_ * factor, std::min(kMinZoom, fitZoom()), kMaxZoom);
     // Mantiene fijo el punto de la imagen que está bajo el cursor.

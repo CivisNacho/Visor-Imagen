@@ -174,3 +174,76 @@ bool SafeFindExif(std::span<const uint8_t> file, ExifSummary& out) {
         return false;
     }
 }
+
+std::vector<MpfImage> MpfImages(std::span<const uint8_t> file) {
+    std::vector<MpfImage> images;
+    if (file.size() < 4 || file[0] != 0xFF || file[1] != 0xD8)
+        return images;
+    // Segmento APP2 "MPF\0" entre las cabeceras (antes de SOS).
+    size_t tiff = 0, tiffEnd = 0;
+    for (size_t pos = 2; pos + 4 <= file.size() && file[pos] == 0xFF;) {
+        const uint8_t marker = file[pos + 1];
+        if (marker == 0xFF) {
+            ++pos;
+            continue;
+        }
+        if (marker == 0xDA || marker == 0xD9)
+            break;
+        const size_t length = (size_t(file[pos + 2]) << 8) | file[pos + 3];
+        if (length < 2 || pos + 2 + length > file.size())
+            break;
+        if (marker == 0xE2 && length >= 2 + 4 + 8 && std::memcmp(&file[pos + 4], "MPF\0", 4) == 0) {
+            tiff = pos + 8;
+            tiffEnd = pos + 2 + length;
+            break;
+        }
+        pos += 2 + length;
+    }
+    if (!tiff)
+        return images;
+
+    // Cabecera TIFF propia del MPF: los desplazamientos del índice y de las imágenes son relativos a ella.
+    const bool little = file[tiff] == 'I' && file[tiff + 1] == 'I';
+    if (!little && !(file[tiff] == 'M' && file[tiff + 1] == 'M'))
+        return images;
+    bool valid = true;
+    const auto read = [&](size_t at, size_t bytes, size_t end) -> uint32_t {
+        if (at < tiff || at + bytes > end) {
+            valid = false;
+            return 0;
+        }
+        uint32_t value = 0;
+        for (size_t i = 0; i < bytes; ++i)
+            value |= uint32_t(file[at + (little ? i : bytes - 1 - i)]) << (8 * i);
+        return value;
+    };
+    const size_t ifd = tiff + read(tiff + 4, 4, tiffEnd);
+    const uint32_t tags = read(ifd, 2, tiffEnd);
+    uint32_t count = 0, entries = 0, entriesBytes = 0;
+    for (uint32_t i = 0; valid && i < tags && i < 64; ++i) {
+        const size_t tag = ifd + 2 + size_t(i) * 12;
+        const uint32_t id = read(tag, 2, tiffEnd);
+        if (id == 0xB001)  // NumberOfImages (LONG)
+            count = read(tag + 8, 4, tiffEnd);
+        else if (id == 0xB002) {  // MPEntry: 16 bytes por imagen
+            entriesBytes = read(tag + 4, 4, tiffEnd);
+            entries = read(tag + 8, 4, tiffEnd);
+        }
+    }
+    if (!valid || count < 2 || count > 32 || entriesBytes < 16ull * count)
+        return images;
+    // La primera entrada es la imagen principal (desplazamiento 0); las demás, vistas previas o estéreo.
+    for (uint32_t i = 1; i < count; ++i) {
+        const size_t entry = tiff + size_t(entries) + size_t(i) * 16;
+        const uint32_t attribute = read(entry, 4, tiffEnd);
+        const uint32_t size = read(entry + 4, 4, tiffEnd);
+        const uint32_t offset = read(entry + 8, 4, tiffEnd);
+        if (!valid)
+            return images;
+        const size_t start = tiff + size_t(offset);
+        if (offset == 0 || size < 4 || start + size > file.size() || file[start] != 0xFF || file[start + 1] != 0xD8)
+            continue;
+        images.push_back({file.subspan(start, size), attribute & 0xFFFFFF});
+    }
+    return images;
+}
