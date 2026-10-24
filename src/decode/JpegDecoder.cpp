@@ -30,10 +30,15 @@ struct JpegContext {
     jmp_buf* jump;
 };
 
+// Filas que libjpeg entrega de una vez (como mucho rec_outbuf_height, 1-4) y que se convierten con el perfil ICC.
+constexpr uint32_t kStagedRows = 4;
+
 // Sin objetos con destructor: longjmp no los destruiría. Un aviso (p. ej. archivo truncado) no es un error y
-// deja una imagen parcial que vale la pena mostrar.
+// deja una imagen parcial que vale la pena mostrar. Con `transform`, cada tanda de filas pasa por `staging`
+// (kStagedRows filas BGRA) y se convierte al salir de libjpeg, aún en caché, sin un búfer de la imagen entera.
 bool DecompressRows(std::span<const uint8_t> bytes, JSAMPARRAY rows, uint32_t width, uint32_t height,
-                    uint32_t denominator, J_COLOR_SPACE space, const std::stop_token& stop) {
+                    uint32_t denominator, J_COLOR_SPACE space, const std::stop_token& stop,
+                    const ColorTransform* transform = nullptr, uint8_t* staging = nullptr) {
     jpeg_decompress_struct cinfo;
     jmp_buf jump;
     JpegContext context;
@@ -62,8 +67,20 @@ bool DecompressRows(std::span<const uint8_t> bytes, JSAMPARRAY rows, uint32_t wi
     jpeg_start_decompress(&cinfo);
     if (cinfo.output_width != width || cinfo.output_height != height)
         context.error.error_exit(reinterpret_cast<j_common_ptr>(&cinfo));
-    while (cinfo.output_scanline < cinfo.output_height)
-        jpeg_read_scanlines(&cinfo, rows + cinfo.output_scanline, cinfo.output_height - cinfo.output_scanline);
+    const uint32_t stride = width * 4;
+    JSAMPROW staged[kStagedRows];
+    for (uint32_t i = 0; i < kStagedRows; ++i)
+        staged[i] = staging + size_t(i) * stride;
+    while (cinfo.output_scanline < cinfo.output_height) {
+        const JDIMENSION y = cinfo.output_scanline;
+        if (!transform) {
+            jpeg_read_scanlines(&cinfo, rows + y, cinfo.output_height - y);
+            continue;
+        }
+        const JDIMENSION n = jpeg_read_scanlines(&cinfo, staged, std::min<JDIMENSION>(kStagedRows, cinfo.output_height - y));
+        for (JDIMENSION i = 0; i < n; ++i)
+            transform->apply(staged[i], stride, rows[y + i], stride, width, 1);
+    }
     jpeg_destroy_decompress(&cinfo);
     return true;
 }
@@ -78,7 +95,8 @@ constexpr uint64_t kStripsFromPixels = 1'000'000;
 // mismos vecinos y el resultado es idéntico al de una sola pasada.
 // nullopt si el archivo no se presta (sin DRI, progresivo, truncado, pequeño…): decide la pasada única.
 std::optional<bool> DecompressStrips(std::span<const uint8_t> b, JSAMPARRAY rows, uint32_t width, uint32_t height,
-                                     uint32_t denominator, J_COLOR_SPACE space, const std::stop_token& stop) {
+                                     uint32_t denominator, J_COLOR_SPACE space, const std::stop_token& stop,
+                                     const ColorTransform* transform) {
     if (uint64_t(width) * height < kStripsFromPixels)
         return std::nullopt;
     size_t pos = 2, sof = 0, headerEnd = 0;
@@ -181,13 +199,14 @@ std::optional<bool> DecompressStrips(std::span<const uint8_t> b, JSAMPARRAY rows
             const uint32_t outCount = (subH + denominator - 1) / denominator;
             const uint32_t keepFirst = bounds[k] * mcuH / denominator;
             const uint32_t keepLast = k + 1 == count ? height : bounds[k + 1] * mcuH / denominator;
-            std::vector<uint8_t> scratch(size_t(width) * 4);
+            std::vector<uint8_t> scratch(size_t(width) * 4), staging(transform ? size_t(width) * 4 * kStagedRows : 0);
             std::vector<JSAMPROW> stripRows(outCount);
             for (uint32_t j = 0; j < outCount; ++j) {
                 const uint32_t y = outFirst + j;
                 stripRows[j] = y >= keepFirst && y < keepLast ? rows[y] : scratch.data();
             }
-            return DecompressRows(jpeg, stripRows.data(), width, outCount, denominator, space, stop);
+            return DecompressRows(jpeg, stripRows.data(), width, outCount, denominator, space, stop, transform,
+                                  staging.data());
         } catch (...) {
             return false;
         }
@@ -334,14 +353,15 @@ bool JpegDecoder::decodeEmbeddedPreview(const DecodeTarget& target, const std::s
 }
 
 bool JpegDecoder::decompress(uint8_t* data, uint32_t pitch, uint32_t width, uint32_t height, uint32_t denominator,
-                             bool cmyk, const std::stop_token& stop) {
+                             bool cmyk, const std::stop_token& stop, const ColorTransform* transform) {
     std::vector<JSAMPROW> rows(height);
     for (uint32_t y = 0; y < height; ++y)
         rows[y] = data + size_t(y) * pitch;
     const J_COLOR_SPACE space = cmyk ? JCS_CMYK : JCS_EXT_BGRA;
-    if (const auto strips = DecompressStrips(bytes_, rows.data(), width, height, denominator, space, stop))
+    if (const auto strips = DecompressStrips(bytes_, rows.data(), width, height, denominator, space, stop, transform))
         return *strips;
-    return DecompressRows(bytes_, rows.data(), width, height, denominator, space, stop);
+    std::vector<uint8_t> staging(transform ? size_t(width) * 4 * kStagedRows : 0);
+    return DecompressRows(bytes_, rows.data(), width, height, denominator, space, stop, transform, staging.data());
 }
 
 // Sin vía YUV: se midió (Fase 4) que la conversión SIMD de TurboJPEG es tan barata que decodificar
@@ -372,15 +392,8 @@ bool JpegDecoder::decode(const DecodeTarget& target, uint32_t denominator, const
         return true;
     }
 
+    // libjpeg escribe filas completas en orden y nunca lee el destino, apto para write-combined.
+    // JCS_EXT_BGRA garantiza alfa = 0xFF ("premultiplicado"); con perfil ICC lcms copia ese alfa.
     const auto transform = ColorTransform::Create(icc_, ColorInput::Bgra8);
-    if (!transform) {
-        // Camino rápido: libjpeg escribe filas completas en orden y nunca lee el destino,
-        // apto para write-combined. JCS_EXT_BGRA garantiza alfa = 0xFF ("premultiplicado").
-        return decompress(target.data, target.pitch, width, height, denominator, false, stop);
-    }
-    std::vector<uint8_t> bgra(size_t(stride) * height);
-    if (!decompress(bgra.data(), stride, width, height, denominator, false, stop))
-        return false;
-    transform->apply(bgra.data(), stride, target.data, target.pitch, width, height);
-    return true;
+    return decompress(target.data, target.pitch, width, height, denominator, false, stop, transform.get());
 }

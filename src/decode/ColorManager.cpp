@@ -7,6 +7,8 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -92,7 +94,20 @@ ColorTransform::~ColorTransform() {
 
 void ColorTransform::apply(const uint8_t* src, uint32_t srcStride, uint8_t* dst, uint32_t dstStride,
                            uint32_t width, uint32_t height) const {
-    cmsDoTransformLineStride(handle_, src, dst, width, height, srcStride, dstStride, 0, 0);
+    // lcms tarda ~15 ns por píxel en un hilo: en una foto grande, más que decodificarla. Por franjas en
+    // paralelo (la transformación no tiene caché y admite varios hilos a la vez).
+    constexpr uint64_t kPixelsPerThread = 256 * 1024;
+    const uint32_t count = uint32_t(std::clamp<uint64_t>(uint64_t(width) * height / kPixelsPerThread, 1,
+                                                         std::max(1u, std::thread::hardware_concurrency())));
+    const auto band = [&](uint32_t k) {
+        const uint32_t y0 = uint32_t(uint64_t(height) * k / count), y1 = uint32_t(uint64_t(height) * (k + 1) / count);
+        cmsDoTransformLineStride(handle_, src + size_t(y0) * srcStride, dst + size_t(y0) * dstStride, width, y1 - y0,
+                                 srcStride, dstStride, 0, 0);
+    };
+    std::vector<std::jthread> threads;
+    for (uint32_t k = 1; k < count; ++k)
+        threads.emplace_back(band, k);
+    band(0);
 }
 
 void NaiveCmykToBgra(const uint8_t* src, uint8_t* dst, uint32_t width, bool inverted) {

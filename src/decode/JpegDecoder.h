@@ -4,6 +4,8 @@
 
 #include <vector>
 
+class ColorTransform;
+
 // libjpeg-turbo (API TurboJPEG 3, SIMD).
 class JpegDecoder final : public IDecoder {
 public:
@@ -24,7 +26,7 @@ public:
 private:
     void scanMarkers();
     bool decompress(uint8_t* data, uint32_t pitch, uint32_t width, uint32_t height, uint32_t denominator, bool cmyk,
-                    const std::stop_token& stop);
+                    const std::stop_token& stop, const ColorTransform* transform = nullptr);
 
     std::span<const uint8_t> bytes_;
     void* handle_;
