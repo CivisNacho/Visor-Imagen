@@ -26,6 +26,7 @@ constexpr UINT WM_APP_DECODED = WM_APP + 1;
 constexpr UINT WM_APP_FOLDER_CHANGED = WM_APP + 2;
 constexpr UINT_PTR kBenchTimer = 1;
 constexpr UINT_PTR kAnimationTimer = 2;
+constexpr UINT_PTR kBurstTimer = 4;
 
 using Clock = std::chrono::steady_clock;
 
@@ -145,6 +146,8 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == L"--bench")
             bench_ = true;
+        else if (args[i] == L"--burst" && i + 1 < args.size())
+            burstLeft_ = std::wcstol(args[++i].c_str(), nullptr, 10);  // --bench: N pasos cada 33 ms y espera a la completa
         else if (args[i] == L"--dump" && i + 1 < args.size()) {
             bench_ = true;
             dumpPath_ = args[++i];
@@ -609,6 +612,8 @@ void App::onDecoded() {
                                   : std::make_shared<GpuImage>(*gpu_, out.frames, out.info));
             if (out.kind == DecodeKind::Full)
                 stamps_[out.path] = StampOf(out.path);
+            if (benchPhase_ == 9 && out.path == currentPath_)
+                benchDetail_ += std::format("{}: decode={:.0f} at={:.0f}; ", out.kind == DecodeKind::Preview ? "preview" : "full", out.ms, MsSince(burstStart_));
             if (bench_ && out.path == currentPath_ && benchPhase_ == 0)
                 benchDetail_ += std::format("{}: decode={:.1f} upload={:.1f} at={:.1f}; ",
                                             out.kind == DecodeKind::Preview ? "preview" : "full", out.ms,
@@ -912,7 +917,7 @@ void App::updateTitle() {
 void App::benchStep() {
     // Fases: 0 carga de la actual, 1 espera al prefetch, 3 espera de asentamiento, 4 navegar, 2 fin.
     // Fases extra de --progressive: 5 subiendo tiles por el bucle principal, 6 completado.
-    if (!bench_ || benchPhase_ == 2 || benchPhase_ == 3 || benchPhase_ == 5)
+    if (!bench_ || benchPhase_ == 2 || benchPhase_ == 3 || benchPhase_ == 5 || benchPhase_ == 8)
         return;
     const auto finish = [&](double nextMs) {
         benchPhase_ = 2;
@@ -1003,6 +1008,13 @@ void App::benchStep() {
         }
         benchPhase_ = 3;
         SetTimer(window_.hwnd(), kBenchTimer, 300, nullptr);
+    }
+    if (benchPhase_ == 9 && displayed_ && displayedPath_ == currentPath_ && !displayedIsPreview_)
+        return finish(MsSince(burstStart_));
+    if (benchPhase_ == 4 && burstLeft_ > 0) {
+        benchPhase_ = 8;
+        SetTimer(window_.hwnd(), kBurstTimer, 33, nullptr);  // como la autorrepetición del teclado
+        return;
     }
     if (benchPhase_ == 4) {
         benchPhase_ = 2;  // evita reentrar desde showCurrent
@@ -1265,6 +1277,14 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, kBenchTimer);
             benchPhase_ = 4;
             benchStep();
+        } else if (wp == kBurstTimer) {
+            navigate(+1);
+            if (--burstLeft_ <= 0) {
+                KillTimer(hwnd, kBurstTimer);
+                burstStart_ = Clock::now();
+                benchPhase_ = 9;
+                benchStep();
+            }
         } else if (wp == kChromeTimer) {
             KillTimer(hwnd, kChromeTimer);
             render();  // la interfaz empieza a ocultarse o el aviso a desvanecerse

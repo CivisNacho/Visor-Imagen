@@ -7,10 +7,65 @@
 
 #include <algorithm>
 #include <cmath>
+#include <csetjmp>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <new>
+
+#include <jpeglib.h>
+
+namespace {
+
+// libjpeg informa de los errores con longjmp. El monitor de progreso, al que también llama mientras lee los
+// barridos de un JPEG progresivo, sale igual en cuanto se cancela: TurboJPEG no se puede interrumpir.
+struct JpegContext {
+    jpeg_error_mgr error;  // primero: libjpeg solo nos devuelve este puntero
+    jpeg_progress_mgr progress;
+    const std::stop_token* stop;
+    jmp_buf* jump;
+};
+
+// Sin objetos con destructor: longjmp no los destruiría. Un aviso (p. ej. archivo truncado) no es un error y
+// deja una imagen parcial que vale la pena mostrar.
+bool DecompressRows(std::span<const uint8_t> bytes, JSAMPARRAY rows, uint32_t width, uint32_t height,
+                    uint32_t denominator, J_COLOR_SPACE space, const std::stop_token& stop) {
+    jpeg_decompress_struct cinfo;
+    jmp_buf jump;
+    JpegContext context;
+    context.stop = &stop;
+    context.jump = &jump;
+    cinfo.err = jpeg_std_error(&context.error);
+    context.error.error_exit = [](j_common_ptr c) { longjmp(*reinterpret_cast<JpegContext*>(c->err)->jump, 1); };
+    context.error.output_message = [](j_common_ptr) {};
+    context.progress.progress_monitor = [](j_common_ptr c) {
+        auto* context = reinterpret_cast<JpegContext*>(c->err);
+        if (context->stop->stop_requested())
+            longjmp(*context->jump, 1);
+    };
+#pragma warning(suppress : 4611)  // aquí no hay objetos con destructor
+    if (setjmp(jump)) {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+    jpeg_create_decompress(&cinfo);
+    cinfo.progress = &context.progress;
+    jpeg_mem_src(&cinfo, bytes.data(), static_cast<unsigned long>(bytes.size()));
+    jpeg_read_header(&cinfo, TRUE);
+    cinfo.out_color_space = space;
+    cinfo.scale_num = 1;
+    cinfo.scale_denom = denominator;
+    jpeg_start_decompress(&cinfo);
+    if (cinfo.output_width != width || cinfo.output_height != height)
+        context.error.error_exit(reinterpret_cast<j_common_ptr>(&cinfo));
+    while (cinfo.output_scanline < cinfo.output_height)
+        jpeg_read_scanlines(&cinfo, rows + cinfo.output_scanline, cinfo.output_height - cinfo.output_scanline);
+    jpeg_destroy_decompress(&cinfo);
+    return true;
+}
+
+}  // namespace
 
 JpegDecoder::JpegDecoder(std::span<const uint8_t> bytes) : bytes_(bytes), handle_(tj3Init(TJINIT_DECOMPRESS)) {
     if (!handle_)
@@ -137,11 +192,12 @@ bool JpegDecoder::decodeEmbeddedPreview(const DecodeTarget& target, const std::s
     return true;
 }
 
-bool JpegDecoder::decompress(uint8_t* data, uint32_t pitch, int pixelFormat) {
-    if (tj3Decompress8(handle_, bytes_.data(), bytes_.size(), data, int(pitch), pixelFormat) == 0)
-        return true;
-    // Un aviso (p. ej. archivo truncado) deja una imagen parcial que vale la pena mostrar.
-    return tj3GetErrorCode(handle_) == TJERR_WARNING;
+bool JpegDecoder::decompress(uint8_t* data, uint32_t pitch, uint32_t width, uint32_t height, uint32_t denominator,
+                             bool cmyk, const std::stop_token& stop) {
+    std::vector<JSAMPROW> rows(height);
+    for (uint32_t y = 0; y < height; ++y)
+        rows[y] = data + size_t(y) * pitch;
+    return DecompressRows(bytes_, rows.data(), width, height, denominator, cmyk ? JCS_CMYK : JCS_EXT_BGRA, stop);
 }
 
 // Sin vía YUV: se midió (Fase 4) que la conversión SIMD de TurboJPEG es tan barata que decodificar
@@ -149,15 +205,13 @@ bool JpegDecoder::decompress(uint8_t* data, uint32_t pitch, int pixelFormat) {
 bool JpegDecoder::decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) {
     if (stop.stop_requested())
         return false;
-    if (tj3SetScalingFactor(handle_, tjscalingfactor{1, int(denominator)}) != 0)
-        return false;
     const uint32_t width = ScaledSize(uint32_t(tj3Get(handle_, TJPARAM_JPEGWIDTH)), denominator);
     const uint32_t height = ScaledSize(uint32_t(tj3Get(handle_, TJPARAM_JPEGHEIGHT)), denominator);
     const uint32_t stride = width * 4;
 
     if (cmyk_) {
         std::vector<uint8_t> cmyk(size_t(stride) * height);
-        if (!decompress(cmyk.data(), stride, TJPF_CMYK))
+        if (!decompress(cmyk.data(), stride, width, height, denominator, true, stop))
             return false;
         const auto transform =
             ColorTransform::Create(icc_, adobe_ ? ColorInput::Cmyk8Inverted : ColorInput::Cmyk8);
@@ -176,12 +230,12 @@ bool JpegDecoder::decode(const DecodeTarget& target, uint32_t denominator, const
 
     const auto transform = ColorTransform::Create(icc_, ColorInput::Bgra8);
     if (!transform) {
-        // Camino rápido: TurboJPEG escribe filas completas en orden y nunca lee el destino,
-        // apto para write-combined. TJPF_BGRA garantiza alfa = 0xFF ("premultiplicado").
-        return decompress(target.data, target.pitch, TJPF_BGRA);
+        // Camino rápido: libjpeg escribe filas completas en orden y nunca lee el destino,
+        // apto para write-combined. JCS_EXT_BGRA garantiza alfa = 0xFF ("premultiplicado").
+        return decompress(target.data, target.pitch, width, height, denominator, false, stop);
     }
     std::vector<uint8_t> bgra(size_t(stride) * height);
-    if (!decompress(bgra.data(), stride, TJPF_BGRA))
+    if (!decompress(bgra.data(), stride, width, height, denominator, false, stop))
         return false;
     transform->apply(bgra.data(), stride, target.data, target.pitch, width, height);
     return true;

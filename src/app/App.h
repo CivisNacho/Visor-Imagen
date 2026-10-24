@@ -123,6 +123,8 @@ private:
     int progressiveFrames_ = 0;
     std::chrono::steady_clock::time_point progressiveStart_;
     int benchPhase_ = 0;
+    int burstLeft_ = 0;
+    std::chrono::steady_clock::time_point burstStart_;
     double benchPreviewMs_ = -1;
     double benchFullMs_ = -1;
     double benchProcessMs_ = -1;
