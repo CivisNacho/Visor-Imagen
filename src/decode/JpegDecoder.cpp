@@ -13,6 +13,9 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <numeric>
+#include <optional>
+#include <thread>
 
 #include <jpeglib.h>
 
@@ -62,6 +65,144 @@ bool DecompressRows(std::span<const uint8_t> bytes, JSAMPARRAY rows, uint32_t wi
     while (cinfo.output_scanline < cinfo.output_height)
         jpeg_read_scanlines(&cinfo, rows + cinfo.output_scanline, cinfo.output_height - cinfo.output_scanline);
     jpeg_destroy_decompress(&cinfo);
+    return true;
+}
+
+// Por debajo de esto (píxeles de salida) arrancar hilos y repetir cabeceras no compensa.
+constexpr uint64_t kStripsFromPixels = 1'000'000;
+
+// JPEG secuencial con marcadores de reinicio: cada intervalo empieza con la predicción DC a cero, así que una
+// franja de filas de MCU que empiece en uno se decodifica como un JPEG aparte (la cabecera con otra altura y
+// sus intervalos renumerados), cada una en un hilo. La franja arranca un periodo de reinicio antes y acaba
+// una fila de MCU después, y esas filas se descartan: el suavizado del croma (fancy upsampling) ve así los
+// mismos vecinos y el resultado es idéntico al de una sola pasada.
+// nullopt si el archivo no se presta (sin DRI, progresivo, truncado, pequeño…): decide la pasada única.
+std::optional<bool> DecompressStrips(std::span<const uint8_t> b, JSAMPARRAY rows, uint32_t width, uint32_t height,
+                                     uint32_t denominator, J_COLOR_SPACE space, const std::stop_token& stop) {
+    if (uint64_t(width) * height < kStripsFromPixels)
+        return std::nullopt;
+    size_t pos = 2, sof = 0, headerEnd = 0;
+    uint32_t restart = 0, components = 0, jpegW = 0, jpegH = 0, hMax = 1, vMax = 1;
+    while (pos + 4 <= b.size() && b[pos] == 0xFF) {
+        const uint8_t marker = b[pos + 1];
+        if (marker == 0xFF) {  // relleno
+            ++pos;
+            continue;
+        }
+        const size_t length = (size_t(b[pos + 2]) << 8) | b[pos + 3];
+        if (length < 2 || pos + 2 + length > b.size())
+            return std::nullopt;
+        const uint8_t* s = b.data() + pos + 4;
+        if (marker == 0xC0 || marker == 0xC1) {  // SOF secuencial con Huffman
+            components = length >= 8 ? s[5] : 0;
+            if (!components || length < 8 + 3 * size_t(components))
+                return std::nullopt;
+            sof = pos;
+            jpegH = (uint32_t(s[1]) << 8) | s[2];
+            jpegW = (uint32_t(s[3]) << 8) | s[4];
+            for (uint32_t c = 0; c < components; ++c) {
+                hMax = std::max<uint32_t>(hMax, s[7 + 3 * c] >> 4);
+                vMax = std::max<uint32_t>(vMax, s[7 + 3 * c] & 15);
+            }
+        } else if (marker >= 0xC2 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) {
+            return std::nullopt;  // progresivo, sin pérdida o aritmético
+        } else if (marker == 0xDD && length >= 4) {
+            restart = (uint32_t(s[0]) << 8) | s[1];
+        } else if (marker == 0xDA) {
+            if (!sof || s[0] != components)  // un único barrido con todos los componentes
+                return std::nullopt;
+            headerEnd = pos + 2 + length;
+            break;
+        }
+        pos += 2 + length;
+    }
+    if (!headerEnd || !restart || !jpegW || !jpegH || hMax > 4 || vMax > 4)
+        return std::nullopt;
+
+    // Un barrido de un solo componente tiene MCU de un bloque, sea cual sea su muestreo.
+    const uint32_t mcuW = components == 1 ? 8 : 8 * hMax, mcuH = components == 1 ? 8 : 8 * vMax;
+    const uint32_t mcusPerRow = (jpegW + mcuW - 1) / mcuW, mcuRows = (jpegH + mcuH - 1) / mcuH;
+    // Inicio de cada intervalo (tras SOS o tras su RST). Un archivo truncado o con barridos extra se deja a
+    // la pasada única, que sabe mostrar lo que haya.
+    std::vector<size_t> starts{headerEnd}, ends;
+    for (size_t i = headerEnd;;) {
+        const auto* ff = static_cast<const uint8_t*>(std::memchr(b.data() + i, 0xFF, b.size() - i));
+        if (!ff || ff + 1 >= b.data() + b.size())
+            return std::nullopt;
+        i = size_t(ff - b.data());
+        const uint8_t marker = ff[1];
+        if (marker == 0x00 || marker == 0xFF) {  // byte escapado o relleno
+            i += marker == 0x00 ? 2 : 1;
+            continue;
+        }
+        ends.push_back(i);
+        if (marker < 0xD0 || marker > 0xD7) {
+            if (marker != 0xD9)
+                return std::nullopt;
+            break;
+        }
+        starts.push_back(i + 2);
+        i += 2;
+    }
+    if (starts.size() != (uint64_t(mcusPerRow) * mcuRows + restart - 1) / restart)
+        return std::nullopt;
+
+    // Las franjas empiezan en filas de MCU donde también empieza un intervalo: múltiplos de `period`.
+    const uint32_t period = restart / std::gcd(restart, mcusPerRow);
+    // Al menos 4 periodos por franja: las filas que se decodifican de más no deben pesar.
+    const uint32_t count = std::min({std::max(1u, std::thread::hardware_concurrency()), 16u, mcuRows / (4 * period)});
+    if (count < 2)
+        return std::nullopt;
+    std::vector<uint32_t> bounds{0};
+    for (uint32_t k = 1; k < count; ++k)
+        bounds.push_back(uint32_t(std::lround(double(k) * mcuRows / count / period)) * period);
+    bounds.push_back(mcuRows);
+
+    const auto decodeStrip = [&](uint32_t k) -> bool {
+        try {
+            const uint32_t first = k ? bounds[k] - period : 0;
+            const uint32_t last = std::min(bounds[k + 1] + 1, mcuRows);
+            const uint32_t subH = std::min(last * mcuH, jpegH) - first * mcuH;
+            const size_t firstSegment = size_t(uint64_t(first) * mcusPerRow / restart);
+            const size_t lastSegment = size_t((uint64_t(last) * mcusPerRow - 1) / restart);
+            std::vector<uint8_t> jpeg(b.begin(), b.begin() + ptrdiff_t(headerEnd));
+            jpeg.reserve(headerEnd + ends[lastSegment] - starts[firstSegment] + 2 * (lastSegment - firstSegment) + 2);
+            jpeg[sof + 5] = uint8_t(subH >> 8);
+            jpeg[sof + 6] = uint8_t(subH);
+            for (size_t s = firstSegment; s <= lastSegment; ++s) {
+                jpeg.insert(jpeg.end(), b.begin() + ptrdiff_t(starts[s]), b.begin() + ptrdiff_t(ends[s]));
+                if (s < lastSegment)
+                    jpeg.insert(jpeg.end(), {uint8_t(0xFF), uint8_t(0xD0 + (s - firstSegment) % 8)});
+            }
+            jpeg.insert(jpeg.end(), {uint8_t(0xFF), uint8_t(0xD9)});
+
+            // Filas de salida de la franja; las de contexto van a una fila de descarte.
+            const uint32_t outFirst = first * mcuH / denominator;
+            const uint32_t outCount = (subH + denominator - 1) / denominator;
+            const uint32_t keepFirst = bounds[k] * mcuH / denominator;
+            const uint32_t keepLast = k + 1 == count ? height : bounds[k + 1] * mcuH / denominator;
+            std::vector<uint8_t> scratch(size_t(width) * 4);
+            std::vector<JSAMPROW> stripRows(outCount);
+            for (uint32_t j = 0; j < outCount; ++j) {
+                const uint32_t y = outFirst + j;
+                stripRows[j] = y >= keepFirst && y < keepLast ? rows[y] : scratch.data();
+            }
+            return DecompressRows(jpeg, stripRows.data(), width, outCount, denominator, space, stop);
+        } catch (...) {
+            return false;
+        }
+    };
+    std::vector<char> ok(count);
+    {
+        std::vector<std::jthread> threads;
+        for (uint32_t k = 1; k < count; ++k)
+            threads.emplace_back([&, k] { ok[k] = decodeStrip(k); });
+        ok[0] = decodeStrip(0);
+    }
+    if (stop.stop_requested())
+        return false;
+    if (!std::ranges::all_of(ok, [](char c) { return c != 0; }))
+        return std::nullopt;  // datos dañados en alguna franja: la pasada única muestra lo que pueda
     return true;
 }
 
@@ -197,7 +338,10 @@ bool JpegDecoder::decompress(uint8_t* data, uint32_t pitch, uint32_t width, uint
     std::vector<JSAMPROW> rows(height);
     for (uint32_t y = 0; y < height; ++y)
         rows[y] = data + size_t(y) * pitch;
-    return DecompressRows(bytes_, rows.data(), width, height, denominator, cmyk ? JCS_CMYK : JCS_EXT_BGRA, stop);
+    const J_COLOR_SPACE space = cmyk ? JCS_CMYK : JCS_EXT_BGRA;
+    if (const auto strips = DecompressStrips(bytes_, rows.data(), width, height, denominator, space, stop))
+        return *strips;
+    return DecompressRows(bytes_, rows.data(), width, height, denominator, space, stop);
 }
 
 // Sin vía YUV: se midió (Fase 4) que la conversión SIMD de TurboJPEG es tan barata que decodificar
