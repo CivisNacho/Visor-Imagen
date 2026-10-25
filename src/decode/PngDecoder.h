@@ -22,6 +22,8 @@ public:
     ~PngDecoder() override;
 
     bool readInfo(ImageInfo& info) override;
+    // Reducida: promedio de bloques d×d mientras salen las filas (el inflado cuesta lo mismo, la memoria no).
+    uint32_t maxScaleDenominator() const override { return 8; }
     bool decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) override;
     FrameResult decodeNextFrame(const DecodeTarget& target, uint32_t& delayMs, const std::stop_token& stop) override;
 

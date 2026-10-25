@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <new>
+#if defined(_M_X64) || defined(_M_IX86)
+#include <emmintrin.h>
+#endif
 
 namespace {
 
@@ -39,18 +42,51 @@ spng_ctx* NewContext(std::span<const uint8_t> bytes) {
 
 // RGBA8 → BGRA8 premultiplicado (con conversión de color si hay perfil), en memoria cacheable.
 void ToPremultipliedBgra(const uint8_t* src, uint8_t* dst, uint32_t width, const ColorTransform* transform) {
-    if (transform) {
-        transform->apply(src, width * 4, dst, width * 4, width, 1);
-    } else {
-        for (uint32_t x = 0; x < width; ++x, src += 4, dst += 4) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = src[3];
-        }
-        dst -= size_t(width) * 4;
-    }
+    if (!transform)
+        return RgbaToPremultipliedBgra(src, dst, width);
+    transform->apply(src, width * 4, dst, width * 4, width, 1);
     PremultiplyBgra(dst, width);
+}
+
+// Suma cada bloque horizontal de D píxeles BGRA de la fila en `sums` (4 canales de 16 bits por bloque: como
+// mucho 8 × 8 × 255 al sumar también las D filas). Los bloques completos van de 4 en 4 píxeles con SSE2; el
+// incompleto del borde derecho, escalar.
+template <uint32_t D>
+void AccumulateBlocks(const uint8_t* p, uint16_t* sums, uint32_t width) {
+    uint32_t x = 0;
+#if defined(_M_X64) || defined(_M_IX86)
+    const __m128i zero = _mm_setzero_si128();
+    const auto load = [&](uint32_t px) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + size_t(px) * 4)); };
+    const auto add = [&](uint16_t* sum, __m128i pair) {  // pair: dos píxeles de 16 bits; se suman y se acumulan
+        pair = _mm_add_epi16(pair, _mm_srli_si128(pair, 8));
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(sum), _mm_add_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(sum)), pair));
+    };
+    if constexpr (D == 2) {
+        for (; x + 4 <= width; x += 4, sums += 8) {
+            const __m128i v = load(x);
+            add(sums, _mm_unpacklo_epi8(v, zero));
+            add(sums + 4, _mm_unpackhi_epi8(v, zero));
+        }
+    } else {
+        for (; x + D <= width; x += D, sums += 4) {
+            __m128i t = zero;
+            for (uint32_t k = 0; k < D; k += 4) {
+                const __m128i v = load(x + k);
+                t = _mm_add_epi16(t, _mm_add_epi16(_mm_unpacklo_epi8(v, zero), _mm_unpackhi_epi8(v, zero)));
+            }
+            add(sums, t);
+        }
+    }
+#endif
+    for (uint32_t k = 0; x < width; ++x, ++k) {
+        if (k == D) {
+            k = 0;
+            sums += 4;
+        }
+        const uint8_t* q = p + size_t(x) * 4;
+        sums[0] = uint16_t(sums[0] + q[0]), sums[1] = uint16_t(sums[1] + q[1]);
+        sums[2] = uint16_t(sums[2] + q[2]), sums[3] = uint16_t(sums[3] + q[3]);
+    }
 }
 
 }  // namespace
@@ -145,7 +181,7 @@ void PngDecoder::parseAnimation() {
 }
 
 bool PngDecoder::decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) {
-    if (denominator != 1)
+    if (denominator < 1 || denominator > maxScaleDenominator())
         return false;
     spng_ihdr ihdr{};
     if (spng_get_ihdr(ctx_, &ihdr) != 0)
@@ -159,9 +195,34 @@ bool PngDecoder::decode(const DecodeTarget& target, uint32_t denominator, const 
     const bool interlaced = ihdr.interlace_method != SPNG_INTERLACE_NONE;
     std::vector<uint8_t> rows(interlaced ? rowBytes * ihdr.height : rowBytes);
     std::vector<uint8_t> bgra(rowBytes);
+    // Reducida: cada fila de salida es el promedio (premultiplicado) de un bloque de denominator × denominator
+    // píxeles; los bloques del borde derecho e inferior, incompletos, se promedian con los que tienen.
+    const uint32_t d = denominator;
+    const uint32_t outWidth = ScaledSize(ihdr.width, d), outHeight = ScaledSize(ihdr.height, d);
+    std::vector<uint16_t> sums(d > 1 ? size_t(outWidth) * 4 : 0);
+    std::vector<uint8_t> reduced(d > 1 ? size_t(outWidth) * 4 : 0);
+    const auto emitReduced = [&](uint32_t outY, uint32_t rowsInBlock) {
+        for (uint32_t x = 0; x < outWidth; ++x) {
+            const uint32_t count = std::min(d, ihdr.width - x * d) * rowsInBlock;
+            for (int c = 0; c < 4; ++c)
+                reduced[size_t(x) * 4 + c] = uint8_t((sums[size_t(x) * 4 + c] + count / 2) / count);
+        }
+        std::memcpy(target.data + size_t(outY) * target.pitch, reduced.data(), reduced.size());
+        std::fill(sums.begin(), sums.end(), uint16_t(0));
+    };
     const auto store = [&](const uint8_t* rgba, uint32_t y) {
         ToPremultipliedBgra(rgba, bgra.data(), ihdr.width, transform_.get());
-        std::memcpy(target.data + size_t(y) * target.pitch, bgra.data(), rowBytes);
+        if (d == 1) {
+            std::memcpy(target.data + size_t(y) * target.pitch, bgra.data(), rowBytes);
+            return;
+        }
+        switch (d) {
+        case 2: AccumulateBlocks<2>(bgra.data(), sums.data(), ihdr.width); break;
+        case 4: AccumulateBlocks<4>(bgra.data(), sums.data(), ihdr.width); break;
+        default: AccumulateBlocks<8>(bgra.data(), sums.data(), ihdr.width); break;
+        }
+        if ((y + 1) % d == 0 || y + 1 == ihdr.height)
+            emitReduced(y / d, y % d + 1);
     };
 
     uint32_t rowsDone = 0;
@@ -194,8 +255,10 @@ bool PngDecoder::decode(const DecodeTarget& target, uint32_t denominator, const 
     // Archivo truncado: se muestra lo decodificado y el resto queda transparente.
     if (rowsDone == 0)
         return false;
-    for (uint32_t y = rowsDone; y < ihdr.height; ++y)
-        std::memset(target.data + size_t(y) * target.pitch, 0, rowBytes);
+    if (d > 1 && rowsDone % d != 0)
+        emitReduced(rowsDone / d, rowsDone % d);  // el bloque a medias, con las filas que llegaron
+    for (uint32_t y = (rowsDone + d - 1) / d; y < outHeight; ++y)
+        std::memset(target.data + size_t(y) * target.pitch, 0, size_t(outWidth) * 4);
     return true;
 }
 

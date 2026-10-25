@@ -175,8 +175,6 @@ DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, con
             out.error = i18n::Text(i18n::S::OpenFailed);
         } else if (!decoder) {
             out.error = i18n::Text(i18n::S::Unsupported);
-        } else if (job.kind == DecodeKind::Preview && decoder->maxScaleDenominator() < 4) {
-            out.skipped = true;  // el formato no escala: ni siquiera se lee la cabecera
         } else if (!SafeReadInfo(*decoder, out.info)) {
             out.error = i18n::Text(i18n::S::Corrupt);
         } else if (uint32_t pw = 0, ph = 0; job.kind == DecodeKind::Preview && !out.info.animated &&
@@ -190,19 +188,18 @@ DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, con
                 out.skipped = true;  // decide la completa
         } else {
             uint32_t denominator = 1;
-            if (job.kind == DecodeKind::Preview && out.info.animated) {
-                out.skipped = true;
-            } else if (job.kind == DecodeKind::Preview) {
-                // La escala más pequeña que todavía cubre el viewport.
-                const uint32_t maxDenominator = decoder->maxScaleDenominator();
-                while (denominator * 2 <= maxDenominator &&
-                       ScaledSize(out.info.width, denominator * 2) >= job.minWidth &&
-                       ScaledSize(out.info.height, denominator * 2) >= job.minHeight)
+            if (job.kind == DecodeKind::Preview && !out.info.animated) {
+                // La escala más pequeña que, ajustada a la pantalla (en cualquier orientación), todavía tiene al
+                // menos un píxel por píxel de pantalla: con la vista ajustada se ve igual que la completa.
+                const double w = out.info.width, h = out.info.height;
+                const double fit = std::max(std::min(job.minWidth / w, job.minHeight / h),
+                                            std::min(job.minWidth / h, job.minHeight / w));
+                while (denominator * 2 <= decoder->maxScaleDenominator() && denominator * 2 * fit <= 1.0)
                     denominator *= 2;
-                // En JPEG domina la decodificación entrópica, que no se abarata al escalar: a 1/2 la
-                // vista previa cuesta casi lo mismo que la completa y solo le resta CPU. Compensa desde 1/4.
-                out.skipped = denominator < 4;
             }
+            // Sin reducción posible (ya cabe en la pantalla, el formato no escala, animación): la completa.
+            if (denominator == 1)
+                out.kind = DecodeKind::Full;
             const uint32_t width = ScaledSize(out.info.width, denominator);
             const uint32_t height = ScaledSize(out.info.height, denominator);
             const bool huge = width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
@@ -216,7 +213,7 @@ DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, con
             if (yuv)
                 yuv->hdrOutput = hdr;
             if (out.skipped) {
-            } else if (huge && (job.kind == DecodeKind::Preview || out.info.animated)) {
+            } else if (huge && (out.kind == DecodeKind::Preview || out.info.animated)) {
                 out.error = i18n::Text(i18n::S::TooLargeView);
             } else if (huge && job.prefetch) {
                 out.skipped = true;  // ~1 GB por imagen: no se precarga
@@ -257,6 +254,10 @@ DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, con
     out.ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     return out;
 }
+
+// Precargas a la vez: cada una retiene una staging del tamaño de la imagen (150 MB con 38 MP) hasta subirla.
+// La imagen actual no tiene límite.
+constexpr size_t kMaxPrefetchInFlight = 2;
 
 bool Same(const std::wstring& path, DecodeKind kind, const DecodeJob& job) {
     return job.kind == kind && job.path == path;
@@ -304,16 +305,25 @@ std::vector<DecodeOutput> DecodeScheduler::takeResults() {
     return std::exchange(results_, {});
 }
 
+bool DecodeScheduler::runnable(const DecodeJob& job) const {
+    return !job.prefetch ||
+           size_t(std::ranges::count_if(running_, [](const Running& r) { return r.prefetch; })) < kMaxPrefetchInFlight;
+}
+
 void DecodeScheduler::workerLoop(std::stop_token stop) {
     const auto com = wil::CoInitializeEx(COINIT_MULTITHREADED);  // WIC
     std::unique_lock lock(mutex_);
     for (;;) {
-        if (!wake_.wait(lock, stop, [&] { return !queue_.empty(); }))
+        if (!wake_.wait(lock, stop, [&] { return std::ranges::any_of(queue_, [&](const DecodeJob& j) { return runnable(j); }); }))
             return;
-        const auto best = std::ranges::min_element(queue_, {}, &DecodeJob::priority);
+        auto best = queue_.end();
+        for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+            if (runnable(*it) && (best == queue_.end() || it->priority < best->priority))
+                best = it;
+        }
         const DecodeJob job = std::move(*best);
         queue_.erase(best);
-        const auto running = running_.insert(running_.end(), Running{job.path, job.kind, {}});
+        const auto running = running_.insert(running_.end(), Running{job.path, job.kind, job.prefetch, {}});
         const std::stop_token jobStop = running->stop.get_token();
 
         lock.unlock();
@@ -321,6 +331,8 @@ void DecodeScheduler::workerLoop(std::stop_token stop) {
         lock.lock();
 
         running_.erase(running);
+        if (job.prefetch)
+            wake_.notify_all();  // queda sitio para otra precarga
         if (jobStop.stop_requested() || stop.stop_requested())
             continue;
         results_.push_back(std::move(out));

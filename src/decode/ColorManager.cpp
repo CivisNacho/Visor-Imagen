@@ -2,6 +2,9 @@
 
 #include <DirectXPackedVector.h>
 #include <lcms2.h>
+#if defined(_M_X64) || defined(_M_IX86)
+#include <emmintrin.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -19,6 +22,42 @@ struct ProfileCloser {
     void operator()(void* p) const { cmsCloseProfile(p); }
 };
 using Profile = std::unique_ptr<void, ProfileCloser>;
+
+// Matriz RGB lineal → XYZ (D50) de un perfil de matriz y curvas: sus colorantes, por columnas.
+bool ColorantMatrix(cmsHPROFILE profile, double m[9]) {
+    const cmsTagSignature tags[3] = {cmsSigRedColorantTag, cmsSigGreenColorantTag, cmsSigBlueColorantTag};
+    for (int c = 0; c < 3; ++c) {
+        const auto* xyz = static_cast<const cmsCIEXYZ*>(cmsReadTag(profile, tags[c]));
+        if (!xyz)
+            return false;
+        m[c] = xyz->X, m[3 + c] = xyz->Y, m[6 + c] = xyz->Z;
+    }
+    return true;
+}
+
+bool Invert3x3(const double a[9], double out[9]) {
+    const double det = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6]) +
+                       a[2] * (a[3] * a[7] - a[4] * a[6]);
+    if (std::abs(det) < 1e-12)
+        return false;
+    out[0] = (a[4] * a[8] - a[5] * a[7]) / det, out[1] = (a[2] * a[7] - a[1] * a[8]) / det, out[2] = (a[1] * a[5] - a[2] * a[4]) / det;
+    out[3] = (a[5] * a[6] - a[3] * a[8]) / det, out[4] = (a[0] * a[8] - a[2] * a[6]) / det, out[5] = (a[2] * a[3] - a[0] * a[5]) / det;
+    out[6] = (a[3] * a[7] - a[4] * a[6]) / det, out[7] = (a[1] * a[6] - a[0] * a[7]) / det, out[8] = (a[0] * a[4] - a[1] * a[3]) / det;
+    return true;
+}
+
+const std::array<uint8_t, 4096>& SrgbEncodeTable() {
+    static const auto table = [] {
+        std::array<uint8_t, 4096> t{};
+        for (size_t i = 0; i < t.size(); ++i) {
+            const float c = float(i) / float(t.size() - 1);
+            const float s = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f;
+            t[i] = uint8_t(std::lround(s * 255));
+        }
+        return t;
+    }();
+    return table;
+}
 
 bool IsSrgb(cmsHPROFILE profile) {
     char description[256] = {};
@@ -55,7 +94,32 @@ std::unique_ptr<ColorTransform> ColorTransform::Create(std::span<const uint8_t> 
         cmsCreateTransform(source.get(), format, srgb.get(), TYPE_BGRA_8, INTENT_PERCEPTUAL, flags | kThreadSafe);
     if (!transform)
         return nullptr;
-    return std::unique_ptr<ColorTransform>(new ColorTransform(transform));
+    auto result = std::unique_ptr<ColorTransform>(new ColorTransform(transform));
+    // Con una tabla A2B0 lcms usaría esa tabla (intento perceptual), no la matriz: entonces decide lcms.
+    double toXyz[9], srgbToXyz[9], fromXyz[9];
+    if (!cmyk && cmsIsMatrixShaper(source.get()) && !cmsIsTag(source.get(), cmsSigAToB0Tag) &&
+        ColorantMatrix(source.get(), toXyz) && ColorantMatrix(srgb.get(), srgbToXyz) && Invert3x3(srgbToXyz, fromXyz)) {
+        auto shaper = std::make_unique<MatrixShaper>();
+        const cmsTagSignature curves[3] = {cmsSigRedTRCTag, cmsSigGreenTRCTag, cmsSigBlueTRCTag};
+        bool ok = true;
+        for (int c = 0; c < 3 && ok; ++c) {
+            const auto* curve = static_cast<const cmsToneCurve*>(cmsReadTag(source.get(), curves[c]));
+            ok = curve != nullptr;
+            for (int v = 0; ok && v < 256; ++v) {
+                const float value = cmsEvalToneCurveFloat(curve, float(v) / 255.0f);
+                shaper->curve[c][v] = std::isfinite(value) ? value : 0.0f;  // el bucle no admite NaN
+            }
+        }
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c)
+                shaper->matrix[r * 3 + c] = float(fromXyz[r * 3] * toXyz[c] + fromXyz[r * 3 + 1] * toXyz[3 + c] +
+                                                  fromXyz[r * 3 + 2] * toXyz[6 + c]);
+        }
+        shaper->rgba = input == ColorInput::Rgba8;
+        if (ok)
+            result->shaper_ = std::move(shaper);
+    }
+    return result;
 }
 
 std::unique_ptr<ColorTransform> ColorTransform::CreateFromPrimaries(Primaries primaries) {
@@ -101,13 +165,34 @@ void ColorTransform::apply(const uint8_t* src, uint32_t srcStride, uint8_t* dst,
                                                          std::max(1u, std::thread::hardware_concurrency())));
     const auto band = [&](uint32_t k) {
         const uint32_t y0 = uint32_t(uint64_t(height) * k / count), y1 = uint32_t(uint64_t(height) * (k + 1) / count);
-        cmsDoTransformLineStride(handle_, src + size_t(y0) * srcStride, dst + size_t(y0) * dstStride, width, y1 - y0,
-                                 srcStride, dstStride, 0, 0);
+        if (!shaper_) {
+            cmsDoTransformLineStride(handle_, src + size_t(y0) * srcStride, dst + size_t(y0) * dstStride, width,
+                                     y1 - y0, srcStride, dstStride, 0, 0);
+            return;
+        }
+        for (uint32_t y = y0; y < y1; ++y)
+            applyShaper(src + size_t(y) * srcStride, dst + size_t(y) * dstStride, width);
     };
     std::vector<std::jthread> threads;
     for (uint32_t k = 1; k < count; ++k)
         threads.emplace_back(band, k);
     band(0);
+}
+
+void ColorTransform::applyShaper(const uint8_t* src, uint8_t* dst, uint32_t width) const {
+    const MatrixShaper& s = *shaper_;
+    const float* m = s.matrix;
+    const int ri = s.rgba ? 0 : 2, bi = s.rgba ? 2 : 0;
+    // Índice int (float → size_t es una llamada lenta en MSVC); curvas y matriz son finitas, así que no hay NaN.
+    const uint8_t* table = SrgbEncodeTable().data();
+    const auto encode = [table](float v) { return uint32_t(table[int(std::clamp(v, 0.0f, 1.0f) * 4095.0f + 0.5f)]); };
+    for (uint32_t x = 0; x < width; ++x, src += 4, dst += 4) {
+        const float r = s.curve[0][src[ri]], g = s.curve[1][src[1]], b = s.curve[2][src[bi]];
+        // Una escritura de 32 bits por píxel: el destino puede ser write-combined.
+        const uint32_t out = encode(m[6] * r + m[7] * g + m[8] * b) | encode(m[3] * r + m[4] * g + m[5] * b) << 8 |
+                             encode(m[0] * r + m[1] * g + m[2] * b) << 16 | uint32_t(src[3]) << 24;
+        std::memcpy(dst, &out, 4);
+    }
 }
 
 void NaiveCmykToBgra(const uint8_t* src, uint8_t* dst, uint32_t width, bool inverted) {
@@ -125,15 +210,7 @@ void NaiveCmykToBgra(const uint8_t* src, uint8_t* dst, uint32_t width, bool inve
 }
 
 uint8_t LinearToSrgb8(float value) {
-    static const auto table = [] {
-        std::array<uint8_t, 4096> t{};
-        for (size_t i = 0; i < t.size(); ++i) {
-            const float c = float(i) / float(t.size() - 1);
-            const float s = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f;
-            t[i] = uint8_t(std::lround(s * 255));
-        }
-        return t;
-    }();
+    const auto& table = SrgbEncodeTable();
     if (!(value > 0))  // también NaN
         return 0;
     return table[size_t(std::min(value, 1.0f) * float(table.size() - 1) + 0.5f)];
@@ -210,15 +287,47 @@ void HdrToSdr::linear(float r, float g, float b, float* lin) const {
         lin[row] = std::max(0.0f, gamut_[row][0] * c[0] + gamut_[row][1] * c[1] + gamut_[row][2] * c[2]);
 }
 
-void PremultiplyBgra(uint8_t* p, uint32_t width) {
-    for (uint32_t x = 0; x < width; ++x, p += 4) {
-        const uint32_t a = p[3];
-        if (a == 255)
-            continue;
-        p[0] = uint8_t((p[0] * a + 127) / 255);
-        p[1] = uint8_t((p[1] * a + 127) / 255);
-        p[2] = uint8_t((p[2] * a + 127) / 255);
+// Premultiplica (y con `swap` intercambia R y B) de 4 en 4 píxeles con SSE2. (x + 128 + ((x + 128) >> 8)) >> 8
+// es exactamente (x + 127) / 255 para x ≤ 255·255, así que el resultado es idéntico al del bucle escalar.
+// En ARM64, solo el bucle escalar.
+void PremultiplyPixels(const uint8_t* src, uint8_t* dst, uint32_t width, bool swap) {
+    uint32_t x = 0;
+#if defined(_M_X64) || defined(_M_IX86)
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i half = _mm_set1_epi16(128);
+    const __m128i rgbMask = _mm_set_epi16(0, -1, -1, -1, 0, -1, -1, -1);
+    const __m128i alphaOne = _mm_set_epi16(255, 0, 0, 0, 255, 0, 0, 0);  // el alfa se multiplica por 255/255
+    const auto premultiply = [&](__m128i c) {
+        __m128i a = _mm_shufflehi_epi16(_mm_shufflelo_epi16(c, _MM_SHUFFLE(3, 3, 3, 3)), _MM_SHUFFLE(3, 3, 3, 3));
+        a = _mm_or_si128(_mm_and_si128(a, rgbMask), alphaOne);
+        __m128i x = _mm_add_epi16(_mm_mullo_epi16(c, a), half);
+        x = _mm_srli_epi16(_mm_add_epi16(x, _mm_srli_epi16(x, 8)), 8);
+        if (swap)
+            x = _mm_shufflehi_epi16(_mm_shufflelo_epi16(x, _MM_SHUFFLE(3, 0, 1, 2)), _MM_SHUFFLE(3, 0, 1, 2));
+        return x;
+    };
+    for (; x + 4 <= width; x += 4) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size_t(x) * 4));
+        const __m128i out = _mm_packus_epi16(premultiply(_mm_unpacklo_epi8(v, zero)), premultiply(_mm_unpackhi_epi8(v, zero)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size_t(x) * 4), out);
     }
+#endif
+    for (; x < width; ++x) {
+        const uint8_t* p = src + size_t(x) * 4;
+        uint8_t* q = dst + size_t(x) * 4;
+        const uint32_t a = p[3];
+        const uint8_t c0 = uint8_t((p[0] * a + 127) / 255), c1 = uint8_t((p[1] * a + 127) / 255),
+                      c2 = uint8_t((p[2] * a + 127) / 255);
+        q[0] = swap ? c2 : c0, q[1] = c1, q[2] = swap ? c0 : c2, q[3] = uint8_t(a);
+    }
+}
+
+void PremultiplyBgra(uint8_t* p, uint32_t width) {
+    PremultiplyPixels(p, p, width, false);
+}
+
+void RgbaToPremultipliedBgra(const uint8_t* src, uint8_t* dst, uint32_t width) {
+    PremultiplyPixels(src, dst, width, true);
 }
 
 std::vector<uint16_t> BuildDisplayLut(std::span<const uint8_t> icc, uint32_t size) {

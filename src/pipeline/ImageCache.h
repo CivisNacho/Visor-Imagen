@@ -25,6 +25,8 @@ public:
     // Descarta las entradas con alguna imagen que cumpla `predicate` (p. ej. HDR al cambiar de pantalla).
     void removeIf(const std::function<bool(const GpuImage&)>& predicate);
     void clear();
+    // Descarta todo salvo `path`.
+    void keepOnly(const std::wstring& path);
 
     uint64_t budget() const { return budget_; }
     void setBudget(uint64_t bytes) {

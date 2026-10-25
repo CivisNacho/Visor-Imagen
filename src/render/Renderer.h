@@ -44,6 +44,8 @@ public:
     ~Renderer();
 
     void resize(UINT width, UINT height);
+    UINT width() const { return width_; }
+    UINT height() const { return height_; }
     void setDpi(UINT dpi);
     // Pantalla en la que está la ventana: HDR (swap chain scRGB en float 16) o SDR, con o sin perfil ICC.
     void setDisplay(const DisplayInfo& display);

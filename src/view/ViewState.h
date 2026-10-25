@@ -34,9 +34,10 @@ public:
     // Imagen (píxeles de origen) → pantalla (píxeles físicos).
     D2D1_MATRIX_3X2_F transform() const;
 
-private:
     float rotatedWidth() const { return quarter_ & 1 ? ih_ : iw_; }
     float rotatedHeight() const { return quarter_ & 1 ? iw_ : ih_; }
+
+private:
     float fitZoom() const;
     void clampPan();
     void snap() {

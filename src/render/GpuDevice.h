@@ -49,7 +49,10 @@ public:
         wil::com_ptr<ID3D11DeviceContext> context;
     };
     // Solo el dispositivo D3D11 (lo lento: 100–200 ms en el driver). Se puede llamar desde otro hilo.
-    static D3D CreateD3D11();
+    // La GPU que elija Windows (en portátiles con dos, la integrada salvo que el usuario configure otra);
+    // con `dedicated`, la de alto rendimiento. Medido: la dedicada abre 20–55 ms más lento (copias por PCIe
+    // hacia la pantalla de la integrada) y gasta menos RAM.
+    static D3D CreateD3D11(bool dedicated = false);
 
     // Con `d3d` vacío crea también el dispositivo D3D11.
     explicit GpuDevice(D3D d3d = {});

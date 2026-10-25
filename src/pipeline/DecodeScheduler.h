@@ -21,7 +21,8 @@ struct DecodeJob {
     std::wstring path;
     DecodeKind kind = DecodeKind::Full;
     int priority = 0;  // menor = más urgente
-    // Preview: tamaño mínimo que debe cubrir (el viewport).
+    // Preview: la pantalla en la que se muestra. La imagen se reduce hasta lo que aún basta para verla ajustada a
+    // ella; si no se puede reducir, el resultado es la completa (DecodeOutput::kind).
     uint32_t minWidth = 0;
     uint32_t minHeight = 0;
     // Precarga de una vecina: si resulta ser gigante (teselada) se descarta sin reservar memoria;
@@ -31,7 +32,7 @@ struct DecodeJob {
 
 struct DecodeOutput {
     std::wstring path;
-    DecodeKind kind = DecodeKind::Full;
+    DecodeKind kind = DecodeKind::Full;  // una Preview sin reducción posible sale como Full
     ImageInfo info;                     // dimensiones originales
     std::vector<StagingFrame> frames;   // uno si es estática; en una Preview, más pequeño que info
     std::shared_ptr<TilePyramid> tiled;  // en lugar de frames, si es demasiado grande para una textura
@@ -64,8 +65,11 @@ private:
     struct Running {
         std::wstring path;
         DecodeKind kind;
+        bool prefetch;
         std::stop_source stop;
     };
+
+    bool runnable(const DecodeJob& job) const;
 
     void workerLoop(std::stop_token stop);
 

@@ -27,6 +27,7 @@ public:
     GpuImage(GpuDevice& gpu, std::shared_ptr<TilePyramid> pyramid, const ImageInfo& info);
 
     bool tiled() const { return pyramid_ != nullptr; }
+    float pixelRatio() const { return pixelRatio_; }
     // Dibuja, encima de la vista general, los tiles del nivel adecuado que cubren la vista, subiendo
     // como mucho `uploadBudget` nuevos. false si faltó alguno (hay que dibujar otro fotograma).
     bool drawTiles(ID2D1DeviceContext* dc, const D2D1_MATRIX_3X2_F& transform, D2D1_SIZE_F viewport, float zoom,

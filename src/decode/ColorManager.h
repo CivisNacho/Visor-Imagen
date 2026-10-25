@@ -34,8 +34,18 @@ public:
                uint32_t height) const;
 
 private:
+    // Perfil de matriz y curvas (los de cámaras y móviles: Display P3, Adobe RGB…): curva por tabla, matriz
+    // 3×3 en luz lineal y curva sRGB por tabla. ~5 veces más rápido que lcms y con el mismo resultado (±1).
+    struct MatrixShaper {
+        float curve[3][256];
+        float matrix[9];
+        bool rgba;  // entrada RGBA (si no, BGRA)
+    };
+
     explicit ColorTransform(void* handle) : handle_(handle) {}
+    void applyShaper(const uint8_t* src, uint8_t* dst, uint32_t width) const;
     void* handle_;
+    std::unique_ptr<MatrixShaper> shaper_;
 };
 
 // CMYK → BGRA aproximado, para JPEG CMYK sin perfil embebido. Escribe alfa 0xFF.
@@ -43,6 +53,8 @@ void NaiveCmykToBgra(const uint8_t* src, uint8_t* dst, uint32_t width, bool inve
 
 // BGRA sin premultiplicar → premultiplicado, in situ.
 void PremultiplyBgra(uint8_t* p, uint32_t width);
+// RGBA sin premultiplicar → BGRA premultiplicado (`src` y `dst` pueden coincidir).
+void RgbaToPremultipliedBgra(const uint8_t* src, uint8_t* dst, uint32_t width);
 
 // Luz lineal [0,1] → sRGB de 8 bits (tabla).
 uint8_t LinearToSrgb8(float value);

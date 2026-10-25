@@ -78,8 +78,11 @@ bool DecompressRows(std::span<const uint8_t> bytes, JSAMPARRAY rows, uint32_t wi
             continue;
         }
         const JDIMENSION n = jpeg_read_scanlines(&cinfo, staged, std::min<JDIMENSION>(kStagedRows, cinfo.output_height - y));
-        for (JDIMENSION i = 0; i < n; ++i)
-            transform->apply(staged[i], stride, rows[y + i], stride, width, 1);
+        // Se convierte en el búfer (en caché) y la fila sale de una vez: el destino es write-combined.
+        for (JDIMENSION i = 0; i < n; ++i) {
+            transform->apply(staged[i], stride, staged[i], stride, width, 1);
+            std::memcpy(rows[y + i], staged[i], stride);
+        }
     }
     jpeg_destroy_decompress(&cinfo);
     return true;

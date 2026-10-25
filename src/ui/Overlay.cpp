@@ -80,6 +80,10 @@ float Overlay::infoOpen() const {
     return infoSlide_ * infoSlide_ * (3 - 2 * infoSlide_);  // smoothstep
 }
 
+float Overlay::panelWidth() const {
+    return px(kPanel);
+}
+
 float Overlay::contentWidth() const {
     return std::max(1.0f, width_ - px(kPanel) * infoOpen());
 }
@@ -275,6 +279,8 @@ void Overlay::ensureResources(ID2D1DeviceContext* dc, IDWriteFactory* dwrite) co
     make(valueFormat_, textFont, DWRITE_FONT_WEIGHT_NORMAL, 13.0f, true);
     make(iconFormat_, iconFont, DWRITE_FONT_WEIGHT_NORMAL, 18.0f, false);
     iconFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    make(rowIconFormat_, iconFont, DWRITE_FONT_WEIGHT_NORMAL, 16.0f, false);
+    rowIconFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
 }
 
 void Overlay::fill(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float radius, UINT32 rgb, float alpha) const {
@@ -289,6 +295,149 @@ void Overlay::text(ID2D1DeviceContext* dc, const std::wstring& value, IDWriteTex
                    UINT32 rgb, float alpha) const {
     brush_->SetColor(D2D1::ColorF(rgb, alpha));
     dc->DrawText(value.c_str(), UINT32(value.size()), format, rect, brush_.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+// Panel de información, al estilo de Configuración de Windows 11: cabecera con el nombre y la posición,
+// y tarjetas agrupadas (superficie elevada, borde fino, esquinas de 8 px) con un icono por fila.
+void Overlay::drawInfo(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const InfoModel& info) const {
+    const D2D1_RECT_F panel = panelRect();
+    fill(dc, panel, 0, 0x202020, 1.0f);
+    dc->PushAxisAlignedClip(panel, D2D1_ANTIALIAS_MODE_ALIASED);
+    const float left = panel.left + px(16), right = panel.right - px(16);
+    bool drawing = true;
+
+    // Texto con ajuste de línea en (x, y); devuelve su alto.
+    const auto paragraph = [&](const std::wstring& value, IDWriteTextFormat* format, float x, float y, float w, float alpha,
+                               DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL, float size = 0) {
+        wil::com_ptr<IDWriteTextLayout> layout;
+        if (value.empty() || FAILED(dwrite->CreateTextLayout(value.c_str(), UINT32(value.size()), format, w, px(400), layout.put())))
+            return 0.0f;
+        const DWRITE_TEXT_RANGE all{0, UINT32(value.size())};
+        layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        layout->SetFontWeight(weight, all);
+        if (size > 0)
+            layout->SetFontSize(px(size), all);
+        DWRITE_TEXT_METRICS metrics{};
+        layout->GetMetrics(&metrics);
+        if (drawing) {
+            brush_->SetColor(D2D1::ColorF(kText, alpha));
+            dc->DrawTextLayout(D2D1::Point2F(x, y), layout.get(), brush_.get());
+        }
+        return metrics.height;
+    };
+    const auto measure = [&](const std::wstring& value) {
+        wil::com_ptr<IDWriteTextLayout> layout;
+        DWRITE_TEXT_METRICS metrics{};
+        if (SUCCEEDED(dwrite->CreateTextLayout(value.c_str(), UINT32(value.size()), smallFormat_.get(), px(1000), px(20), layout.put())))
+            layout->GetMetrics(&metrics);
+        return metrics.widthIncludingTrailingWhitespace;
+    };
+    // Tarjeta: una pasada sin dibujar mide el contenido; luego la superficie y el contenido encima.
+    const auto card = [&](float top, auto&& content) {
+        drawing = false;
+        const float bottom = content(top);
+        drawing = true;
+        const D2D1_RECT_F r = D2D1::RectF(left, top, right, bottom);
+        fill(dc, r, px(8), 0x2B2B2B, 1.0f);
+        brush_->SetColor(D2D1::ColorF(kText, 0.08f));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), px(8), px(8)),
+                                 brush_.get(), 1.0f);
+        return content(top);
+    };
+    const auto divider = [&](float y) {
+        if (drawing)
+            fill(dc, D2D1::RectF(left, y, right, y + 1), 0, 0x000000, 0.35f);
+    };
+    const auto icon = [&](const wchar_t* glyph, float top, float h) {
+        if (drawing)
+            text(dc, glyph, rowIconFormat_.get(), D2D1::RectF(left + px(14), top, left + px(40), top + h), kText, 0.85f);
+    };
+    const float textLeft = left + px(52), textW = right - px(16) - textLeft;
+    // Fila: icono a la izquierda; etiqueta tenue y valor debajo.
+    const auto row = [&](const InfoRow& r, float y) {
+        const float top = y + px(9);
+        float h = paragraph(r.key, smallFormat_.get(), textLeft, top, textW, 0.62f);
+        h += paragraph(r.value, valueFormat_.get(), textLeft, top + h + px(1), textW, 0.95f) + px(1);
+        icon(r.glyph, top, h);
+        return top + h + px(9);
+    };
+    const auto rows = [&](const std::vector<InfoRow>& list, float y, bool dividerFirst) {
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (i > 0 || dividerFirst)
+                divider(y);
+            y = row(list[i], y);
+        }
+        return y;
+    };
+    const auto caption = [&](i18n::S s, float y) {
+        return y + px(16) + paragraph(i18n::Text(s), smallFormat_.get(), left + px(2), y + px(16), right - left, 0.9f,
+                                      DWRITE_FONT_WEIGHT_SEMI_BOLD) + px(8);
+    };
+
+    // Sin cabecera (el nombre ya está en la barra de título): la posición en la carpeta, a la derecha del primer rótulo.
+    float y = panel.top - px(4);
+    if (!info.position.empty()) {
+        const float w = measure(info.position);
+        paragraph(info.position, smallFormat_.get(), right - px(2) - w, y + px(16), w + px(2), 0.62f);
+    }
+
+    if (!info.file.empty()) {
+        y = caption(i18n::S::RowFile, y);
+        y = card(y, [&](float top) { return rows(info.file, top, false); });
+    }
+
+    const bool camera = !info.camera.empty() || !info.lens.empty() || !info.exposure.empty() || !info.shot.empty();
+    if (!camera && info.exifRead) {  // estado vacío: icono tenue y aviso, sin tarjeta
+        y = caption(i18n::S::RowCamera, y);
+        const float h = px(64);
+        brush_->SetColor(D2D1::ColorF(kText, 0.10f));
+        const D2D1_RECT_F r = D2D1::RectF(left + 0.5f, y + 0.5f, right - 0.5f, y + h - 0.5f);
+        wil::com_ptr<ID2D1StrokeStyle> dashes;
+        wil::com_ptr<ID2D1Factory> factory;
+        dc->GetFactory(factory.put());
+        factory->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+                                                               D2D1_LINE_JOIN_MITER, 10, D2D1_DASH_STYLE_DASH), nullptr, 0, dashes.put());
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(r, px(8), px(8)), brush_.get(), 1.0f, dashes.get());
+        text(dc, L"", rowIconFormat_.get(), D2D1::RectF(left + px(14), y, left + px(40), y + h), kText, 0.45f);
+        text(dc, i18n::Text(i18n::S::NoCamera), smallFormat_.get(), D2D1::RectF(textLeft, y, right - px(16), y + h), kText, 0.55f);
+    }
+    if (camera) {
+        y = caption(i18n::S::RowCamera, y);
+        y = card(y, [&](float top) {
+            float yy = top;
+            if (!info.camera.empty() || !info.lens.empty()) {  // cámara en grande y objetivo debajo
+                const float t = yy + px(12);
+                float h = paragraph(info.camera, valueFormat_.get(), textLeft, t, textW, 0.96f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14);
+                h += paragraph(info.lens, smallFormat_.get(), textLeft, t + h + px(1), textW, 0.62f) + px(1);
+                icon(L"", t, h);
+                yy = t + h + px(10);
+            }
+            if (!info.exposure.empty()) {  // fichas de exposición, en tantas líneas como haga falta
+                const float chipH = px(26), gap = px(6);
+                float x = left + px(16), cy = yy + (yy > top ? 0 : px(12));
+                for (const auto& chip : info.exposure) {
+                    const float w = measure(chip) + px(18);
+                    if (x > left + px(16) && x + w > right - px(16)) {
+                        x = left + px(16);
+                        cy += chipH + gap;
+                    }
+                    const D2D1_RECT_F r = D2D1::RectF(x, cy, x + w, cy + chipH);
+                    x += w + gap;
+                    if (!drawing)
+                        continue;
+                    fill(dc, r, chipH / 2, kText, 0.06f);
+                    brush_->SetColor(D2D1::ColorF(kText, 0.10f));
+                    dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f),
+                                                               chipH / 2, chipH / 2), brush_.get(), 1.0f);
+                    text(dc, chip, smallFormat_.get(), D2D1::RectF(r.left + px(9), r.top, r.right, r.bottom), kText, 0.92f);
+                }
+                yy = cy + chipH + px(12);
+            }
+            return rows(info.shot, yy, yy > top);
+        });
+    }
+    dc->PopAxisAlignedClip();
 }
 
 void Overlay::draw(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const OverlayModel& model, double now) const {
@@ -319,39 +468,8 @@ void Overlay::draw(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Overlay
         text(dc, side == 0 ? L"" : L"", iconFormat_.get(), r, kText, navAlpha_[side]);
     }
 
-    // Panel de información: lateral, con una tarjeta de Windows 11 (superficie elevada, borde fino y esquinas de 8 px).
-    if (infoSlide_ > 0 && model.hasImage) {
-        const D2D1_RECT_F panel = panelRect();
-        fill(dc, panel, 0, 0x202020, 1.0f);
-        const D2D1_RECT_F card = D2D1::RectF(panel.left + px(12), panel.top + px(4), panel.right - px(12), panel.bottom - px(12));
-        fill(dc, card, px(8), 0x2B2B2B, 1.0f);
-        brush_->SetColor(D2D1::ColorF(kText, 0.08f));
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(card.left + 0.5f, card.top + 0.5f, card.right - 0.5f, card.bottom - 0.5f), px(8), px(8)),
-                                 brush_.get(), 1.0f);
-        const float inner = px(16), textW = card.right - card.left - 2 * inner;
-        float y = card.top + px(14);
-        bool first = true;
-        for (const auto& [key, value] : model.info) {
-            if (y > card.bottom - px(30))
-                break;
-            if (!first) {  // separador entre filas
-                fill(dc, D2D1::RectF(card.left + inner, y - px(6), card.right - inner, y - px(6) + 1), 0, kText, 0.08f);
-                y += px(4);
-            }
-            first = false;
-            text(dc, key, smallFormat_.get(), D2D1::RectF(card.left + inner, y, card.right - inner, y + px(18)), kText, 0.6f);
-            y += px(18);
-            wil::com_ptr<IDWriteTextLayout> layout;
-            if (SUCCEEDED(dwrite->CreateTextLayout(value.c_str(), UINT32(value.size()), valueFormat_.get(), textW, px(200), layout.put()))) {
-                layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-                DWRITE_TEXT_METRICS metrics{};
-                layout->GetMetrics(&metrics);
-                brush_->SetColor(D2D1::ColorF(kText, 0.95f));
-                dc->DrawTextLayout(D2D1::Point2F(card.left + inner, y), layout.get(), brush_.get());
-                y += metrics.height + px(12);
-            }
-        }
-    }
+    if (infoSlide_ > 0 && model.hasImage)
+        drawInfo(dc, dwrite, model.info);
 
     // Barras superior (controles, nombre, ventana) e inferior (datos, zoom, pantalla completa): en ventana,
     // siempre visibles sobre Mica y reservando su espacio; en pantalla completa, flotantes y con fundido.

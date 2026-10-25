@@ -12,16 +12,30 @@
 
 enum class UiAction { None, Previous, Next, RotateRight, FitToggle, Info, Fullscreen, ZoomSlider };
 
+// Panel de información: cabecera con el nombre, tarjeta del archivo y tarjeta de la cámara (si hay EXIF).
+struct InfoRow {
+    const wchar_t* glyph;  // icono de Segoe Fluent Icons
+    std::wstring key, value;
+};
+struct InfoModel {
+    std::wstring position;               // «3 de 15» (el nombre ya está en la barra de título)
+    std::vector<InfoRow> file;           // formato, dimensiones, tamaño, modificado
+    std::wstring camera, lens;           // cabecera de la tarjeta de la cámara
+    std::vector<std::wstring> exposure;  // fichas: «1/250 s», «f/2.8», «ISO 400», «33 mm»
+    std::vector<InfoRow> shot;           // fecha de captura
+    bool exifRead = false;               // sin datos de cámara tras leerla: se dice en vez de dejar el hueco
+};
+
 // Lo que la interfaz muestra, recalculado por App en cada fotograma.
 struct OverlayModel {
     bool hasImage = false;
     std::wstring title;
-    std::wstring details, zoom;  // «JPEG · 3840×2400 · 3/15» abajo a la izquierda; «40 %» abajo a la derecha
+    std::wstring details, zoom;  // error de la imagen abajo a la izquierda; «40 %» abajo a la derecha
     bool loading = false;
     bool fullscreen = false;
     float zoomT = 0, zoom100T = -1;  // control de zoom: posición actual y marca del 100 % (0…1; <0 = sin marca)
     bool canNavigate[2] = {false, false};  // [0] hay imagen anterior, [1] hay siguiente: botones laterales
-    std::vector<std::pair<std::wstring, std::wstring>> info;  // panel de información
+    InfoModel info;  // panel de información
 };
 
 // Capa de interfaz dibujada con Direct2D/DirectWrite sobre la imagen: barra superior con botones,
@@ -52,6 +66,7 @@ public:
     float zoomFraction(float x) const;
 
     void toggleInfo() { infoVisible_ = !infoVisible_; }
+    float panelWidth() const;  // ancho del panel de información abierto (px)
     void toggleHelp() { helpVisible_ = !helpVisible_; }
     bool infoVisible() const { return infoVisible_; }
     bool helpVisible() const { return helpVisible_; }
@@ -89,6 +104,7 @@ private:
     void fill(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float radius, UINT32 rgb, float alpha) const;
     void text(ID2D1DeviceContext* dc, const std::wstring& value, IDWriteTextFormat* format, const D2D1_RECT_F& rect,
               UINT32 rgb, float alpha) const;
+    void drawInfo(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const InfoModel& info) const;
 
     static const std::vector<Button>& Buttons();
 
@@ -111,6 +127,6 @@ private:
 
     // Recursos de dibujo, creados al primer uso (dependientes del dispositivo los pinceles).
     mutable wil::com_ptr<ID2D1SolidColorBrush> brush_;
-    mutable wil::com_ptr<IDWriteTextFormat> titleFormat_, subtitleFormat_, iconFormat_, smallFormat_, valueFormat_;
+    mutable wil::com_ptr<IDWriteTextFormat> titleFormat_, subtitleFormat_, iconFormat_, smallFormat_, valueFormat_, rowIconFormat_;
     mutable UINT formatsDpi_ = 0;
 };

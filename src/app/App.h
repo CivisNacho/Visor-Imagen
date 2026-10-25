@@ -43,6 +43,17 @@ private:
     // Muestra lo mejor que haya en caché para la imagen actual y reprograma los trabajos.
     void showCurrent();
     void placeWindow(float imageW, float imageH);
+    void fitSize(const RECT& work, float imageW, float imageH, int& w, int& h) const;
+    void resizeWindowToImage();
+    bool stepWindowAnimation(double now);
+    void finishWindowAnimation();
+    void toggleInfo();
+    void applyClientSize();
+    struct WindowAnim {
+        RECT from{}, to{};
+        double start = 0;
+        bool active = false;
+    } windowAnim_;
     void scheduleJobs();
     void onDecoded();
     void onFolderChanged();
@@ -68,6 +79,11 @@ private:
     bool fading(double now) const;
     void updateTitle();
     void benchStep();
+    void imageChosen();
+    bool previewSuffices(const GpuImage& preview) const;
+    bool displaySettled() const;
+    SIZE screenSize() const;
+    std::string memoryReport() const;
 
     Window window_;
     std::unique_ptr<GpuDevice> gpu_;
@@ -106,7 +122,7 @@ private:
     OverlayModel overlayModel_;
     bool overlayAnimating_ = false;
     std::wstring infoPath_;  // imagen para la que se calculó el panel de información
-    std::vector<std::pair<std::wstring, std::wstring>> infoRows_;
+    InfoModel info_;
     std::unordered_map<std::wstring, FileStamp> stamps_;
 
     bool dragging_ = false;
@@ -117,13 +133,21 @@ private:
 
     bool showUi_ = false, showInfo_ = false, showHelp_ = false;  // pruebas con --dump
     bool bench_ = false;
+    bool dedicatedGpu_ = false;  // --gpu dedicated: la GPU de alto rendimiento en equipos con dos
     std::wstring dumpPath_;
     float dumpZoom_ = 0;
     bool dumpProgressive_ = false;
     int progressiveFrames_ = 0;
     std::chrono::steady_clock::time_point progressiveStart_;
     int benchPhase_ = 0;
+    bool trimPending_ = false;
+    bool cacheIdle_ = false;  // caché vaciada tras kIdleCacheMs en la misma imagen: sin precarga
+    std::vector<std::wstring> prefetch_;  // vecinas pedidas en la última planificación (--bench espera a que lleguen)
     int burstLeft_ = 0;
+    UINT burstMs_ = 33;
+    int burstReturn_ = 0;
+    bool benchSettle_ = false;
+    int burstMisses_ = 0;
     std::chrono::steady_clock::time_point burstStart_;
     double benchPreviewMs_ = -1;
     double benchFullMs_ = -1;

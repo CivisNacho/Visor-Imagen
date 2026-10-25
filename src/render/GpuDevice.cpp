@@ -2,6 +2,7 @@
 
 #include "render/YuvConverter.h"
 
+#include <dxgi1_6.h>
 #include <wil/result.h>
 
 #include <chrono>
@@ -9,17 +10,28 @@
 
 namespace {
 
-HRESULT CreateD3D(D3D_DRIVER_TYPE type, UINT flags, ID3D11Device** device, ID3D11DeviceContext** context) {
+HRESULT CreateD3D(D3D_DRIVER_TYPE type, UINT flags, ID3D11Device** device, ID3D11DeviceContext** context,
+                  IDXGIAdapter* adapter = nullptr) {
     static const D3D_FEATURE_LEVEL levels[] = {
         D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
     };
-    return D3D11CreateDevice(nullptr, type, nullptr, flags, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
-                             device, nullptr, context);
+    return D3D11CreateDevice(adapter, adapter ? D3D_DRIVER_TYPE_UNKNOWN : type, nullptr, flags, levels,
+                             ARRAYSIZE(levels), D3D11_SDK_VERSION, device, nullptr, context);
+}
+
+// La GPU de alto rendimiento; nullptr si no se puede pedir.
+wil::com_ptr<IDXGIAdapter> HighPerformanceAdapter() {
+    wil::com_ptr<IDXGIFactory6> factory;
+    wil::com_ptr<IDXGIAdapter> adapter;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.put()))) ||
+        FAILED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(adapter.put()))))
+        return nullptr;
+    return adapter;
 }
 
 }  // namespace
 
-GpuDevice::D3D GpuDevice::CreateD3D11() {
+GpuDevice::D3D GpuDevice::CreateD3D11(bool dedicated) {
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
 #ifndef NDEBUG
     // La capa de depuración solo existe si están instaladas las Graphics Tools.
@@ -27,6 +39,9 @@ GpuDevice::D3D GpuDevice::CreateD3D11() {
         flags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
     D3D d3d;
+    if (const auto adapter = dedicated ? HighPerformanceAdapter() : nullptr;
+        adapter && SUCCEEDED(CreateD3D(D3D_DRIVER_TYPE_HARDWARE, flags, d3d.device.put(), d3d.context.put(), adapter.get())))
+        return d3d;
     if (FAILED(CreateD3D(D3D_DRIVER_TYPE_HARDWARE, flags, d3d.device.put(), d3d.context.put())))
         THROW_IF_FAILED(CreateD3D(D3D_DRIVER_TYPE_WARP, flags, d3d.device.put(), d3d.context.put()));
     return d3d;
