@@ -6,7 +6,7 @@
          IgnorableNamespaces="uap rescap">
   <Identity Name="@IDENTITY@" Publisher="@PUBLISHER@" Version="@VERSION@" ProcessorArchitecture="@ARCH@"/>
   <Properties>
-    <DisplayName>Visor</DisplayName>
+    <DisplayName>Visor - Visor de imágenes</DisplayName>
     <PublisherDisplayName>@PUBLISHER_DISPLAY@</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
@@ -15,6 +15,15 @@
   </Dependencies>
   <Resources>
     <Resource Language="es-ES"/>
+    <Resource Language="en-US"/>
+    <Resource Language="fr-FR"/>
+    <Resource Language="de-DE"/>
+    <Resource Language="it-IT"/>
+    <Resource Language="pt-BR"/>
+    <Resource Language="zh-Hant"/>
+    <Resource Language="zh-Hans"/>
+    <Resource Language="ja-JP"/>
+    <Resource Language="hi-IN"/>
   </Resources>
   <Applications>
     <Application Id="Visor" Executable="Visor.exe" EntryPoint="Windows.FullTrustApplication">

@@ -15,11 +15,29 @@ constexpr float kNavW = 36, kNavH = 64, kNavInset = 12, kNavReach = 120;  // bot
 constexpr double kIdleHide = 2.0;   // segundos sin mover el ratón hasta ocultarse
 constexpr float kFadeSpeed = 8.0f;  // ~125 ms
 constexpr float kSlideSpeed = 5.0f; // ~200 ms
+constexpr float kHoverIn = 16.0f, kHoverOut = 9.0f;   // resaltado: entra en ~60 ms, sale en ~110 ms
+constexpr float kPressIn = 30.0f, kPressOut = 10.0f;  // pulsación: inmediata al bajar, suave al soltar
+constexpr float kHelpSpeed = 9.0f;
 constexpr double kLoadingDelay = 0.15;
+constexpr double kTipDelay = 0.45;  // pausa sobre un botón hasta que aparece su etiqueta
+constexpr double kToastIn = 0.2, kToastOut = 0.3, kToastTime = 2.5;
+constexpr float kWide = 8192.0f;  // ancho de maquetación de las líneas sin ajuste
+constexpr float kPi = 3.14159265f;
 
-constexpr UINT32 kChrome = 0x1C1C1C;
+constexpr float kPanelGap = 4;  // del borde de la imagen a las tarjetas del panel (a la derecha, kMargin)
+constexpr float kCardFill = 0.05f, kCardStroke = 0.075f;  // tarjetas: blanco translúcido sobre el fondo de la ventana
+
 constexpr UINT32 kText = 0xFFFFFF;
-constexpr UINT32 kAccent = 0x60CDFF;
+constexpr UINT32 kSurface = 0x2C2C2C;  // superficies elevadas (etiquetas, avisos, ayuda, botones laterales)
+
+float Approach(float value, float target, float step) {
+    return target > value ? std::min(target, value + step) : std::max(target, value - step);
+}
+
+float EaseOut(float t) {  // cúbica: rápida al empezar, suave al llegar
+    const float u = 1 - std::clamp(t, 0.0f, 1.0f);
+    return 1 - u * u * u;
+}
 
 const wchar_t* PickFont(IDWriteFactory* dwrite, std::initializer_list<const wchar_t*> candidates) {
     wil::com_ptr<IDWriteFontCollection> fonts;
@@ -74,7 +92,6 @@ D2D1_RECT_F Overlay::barRect() const {
 D2D1_RECT_F Overlay::footerRect() const {
     return D2D1::RectF(0, height_ - px(kBar), contentWidth(), height_);
 }
-
 
 float Overlay::infoOpen() const {
     return infoSlide_ * infoSlide_ * (3 - 2 * infoSlide_);  // smoothstep
@@ -181,6 +198,8 @@ Overlay::Hit Overlay::hitTest(D2D1_POINT_2F p) const {
         if (inside(zoomSliderRect()))
             return {UiAction::ZoomSlider};
     }
+    if (!hasImage_ && inside(openRect_))
+        return {UiAction::Open};
     for (int side = 0; side < 2; ++side) {
         if (navEnabled_[side] && navAlpha_[side] >= 0.3f && inside(navRect(side)))
             return {side == 0 ? UiAction::Previous : UiAction::Next};
@@ -190,51 +209,79 @@ Overlay::Hit Overlay::hitTest(D2D1_POINT_2F p) const {
 
 void Overlay::showToast(std::wstring text, double now) {
     toast_ = std::move(text);
-    toastUntil_ = now + 2.5;
+    toastStart_ = now;
+    toastUntil_ = now + kToastTime;
 }
 
 bool Overlay::update(const OverlayModel& model, double now) {
     hasImage_ = model.hasImage;
-    const float dt = float(std::clamp(now - lastUpdate_, 0.0, 0.1));
+    float dt = float(std::clamp(now - lastUpdate_, 0.0, 0.1));
+    if (!moving_)
+        dt = std::min(dt, 1.0f / 60);  // primer fotograma tras el reposo: la animación empieza desde el principio
     lastUpdate_ = now;
+    bool moving = false;
+    const auto approach = [&](float& value, float target, float speed) {
+        value = pinned_ ? target : Approach(value, target, speed * dt);
+        moving |= value != target;
+    };
 
     const bool hold = pinned_ || infoVisible_ || helpVisible_ || !model.hasImage || (mouseInside_ && overChrome(mouse_));
-    const float target = hold || now - lastMove_ < kIdleHide ? 1.0f : 0.0f;
-    const float step = kFadeSpeed * dt;
-    chromeAlpha_ = target > chromeAlpha_ ? std::min(target, chromeAlpha_ + step) : std::max(target, chromeAlpha_ - step);
-    if (pinned_)
-        chromeAlpha_ = 1;  // pruebas: sin fundido
+    approach(chromeAlpha_, hold || now - lastMove_ < kIdleHide ? 1.0f : 0.0f, kFadeSpeed);
+    approach(infoSlide_, infoVisible_ && model.hasImage ? 1.0f : 0.0f, kSlideSpeed);
+    approach(helpAlpha_, helpVisible_ ? 1.0f : 0.0f, kHelpSpeed);
 
-    const float infoTarget = infoVisible_ && model.hasImage ? 1.0f : 0.0f;
-    if (pinned_)
-        infoSlide_ = infoTarget;
-    else if (infoTarget > infoSlide_)
-        infoSlide_ = std::min(infoTarget, infoSlide_ + kSlideSpeed * dt);
-    else
-        infoSlide_ = std::max(infoTarget, infoSlide_ - kSlideSpeed * dt);
+    // Desplazamiento del panel: dentro de lo que sobra de su contenido, con suavizado.
+    infoScrollTarget_ = std::clamp(infoScrollTarget_, 0.0f, std::max(0.0f, infoExtent_ - (height_ - contentTop())));
+    infoScroll_ += (infoScrollTarget_ - infoScroll_) * (pinned_ ? 1.0f : 1.0f - std::exp(-dt * 20.0f));
+    if (std::fabs(infoScrollTarget_ - infoScroll_) < 0.5f)
+        infoScroll_ = infoScrollTarget_;
+    moving |= infoScroll_ != infoScrollTarget_;
 
     if (model.loading && loadingSince_ < 0)
         loadingSince_ = now;
     else if (!model.loading)
         loadingSince_ = -1;
+    moving |= loadingSince_ >= 0;
 
     // Botones laterales: aparecen al acercar el puntero a cada borde, solo si hay imagen en ese sentido.
     const int zone = mouseInside_ ? navZone(mouse_) : -1;
-    bool navFading = false;
     for (int side = 0; side < 2; ++side) {
         navEnabled_[side] = model.canNavigate[side];
-        const float navTarget = zone == side && navEnabled_[side] ? 1.0f : 0.0f;
-        navAlpha_[side] = navTarget > navAlpha_[side] ? std::min(navTarget, navAlpha_[side] + step)
-                                                      : std::max(navTarget, navAlpha_[side] - step);
-        navFading |= navAlpha_[side] != navTarget;
+        approach(navAlpha_[side], zone == side && navEnabled_[side] ? 1.0f : 0.0f, kFadeSpeed);
     }
 
-    const bool fading = chromeAlpha_ != target || infoSlide_ != infoTarget || navFading;
-    const bool loadingBar = loadingSince_ >= 0;
-    const bool toastFading = toastUntil_ >= 0 && now > toastUntil_ && now < toastUntil_ + 0.3;
-    if (toastUntil_ >= 0 && now >= toastUntil_ + 0.3)
-        toastUntil_ = -1;
-    return fading || loadingBar || toastFading;
+    // Resaltado y pulsación. Con un botón pulsado solo cuenta él (y el control de zoom, aunque el puntero salga).
+    UiAction hot = mouseInside_ ? hitTest(mouse_).action : UiAction::None;
+    if (pressed_ != UiAction::None)
+        hot = pressed_ == UiAction::ZoomSlider || hot == pressed_ ? pressed_ : UiAction::None;
+    for (size_t i = 1; i < size_t(UiAction::Count); ++i) {
+        const bool over = hot == UiAction(i), down = over && pressed_ == UiAction(i);
+        approach(hover_[i], over ? 1.0f : 0.0f, over ? kHoverIn : kHoverOut);
+        approach(press_[i], down ? 1.0f : 0.0f, down ? kPressIn : kPressOut);
+    }
+
+    // Etiqueta: tras una pausa sobre el botón; ya visible, pasa al botón vecino sin esperar.
+    UiAction tip = UiAction::None;
+    if (pressed_ == UiAction::None && (hot == UiAction::Fullscreen || hot == UiAction::RotateRight ||
+                                       hot == UiAction::FitToggle || hot == UiAction::Info))
+        tip = hot;
+    if (tip != tipHover_) {
+        tipHover_ = tip;
+        tipSince_ = now;
+    }
+    const bool tipShown = tipHover_ != UiAction::None && (pinned_ || tipAlpha_ > 0 || now - tipSince_ >= kTipDelay);
+    if (tipShown)
+        tipAction_ = tipHover_;
+    approach(tipAlpha_, tipShown ? 1.0f : 0.0f, tipShown ? 10.0f : 14.0f);
+
+    if (toastUntil_ >= 0) {
+        if (now >= toastUntil_ + kToastOut)
+            toastUntil_ = -1;
+        else
+            moving |= now - toastStart_ < kToastIn || now > toastUntil_;
+    }
+    moving_ = moving;
+    return moving;
 }
 
 double Overlay::nextWake(double now) const {
@@ -247,24 +294,55 @@ double Overlay::nextWake(double now) const {
         consider(lastMove_ + kIdleHide);
     if (toastUntil_ >= 0)
         consider(toastUntil_);
+    if (tipHover_ != UiAction::None && tipAlpha_ <= 0)
+        consider(tipSince_ + kTipDelay);
     return wake;
+}
+
+void Overlay::releaseDeviceResources() {
+    brush_.reset();
+    scrim_.reset();
+    dashes_.reset();
+    texts_.clear();
+    formatsDpi_ = 0;  // formatos y textos se rehacen con la fábrica del dispositivo nuevo
 }
 
 void Overlay::ensureResources(ID2D1DeviceContext* dc, IDWriteFactory* dwrite) const {
     if (!brush_)
         THROW_IF_FAILED(dc->CreateSolidColorBrush(D2D1::ColorF(kText), brush_.put()));
+    if (!scrim_) {
+        // Degradado de las barras flotantes: oscurece el borde de la imagen lo justo para leer encima.
+        const D2D1_GRADIENT_STOP stops[] = {
+            {0.0f, D2D1::ColorF(0x000000, 0.72f)}, {0.42f, D2D1::ColorF(0x000000, 0.36f)}, {1.0f, D2D1::ColorF(0x000000, 0.0f)}};
+        wil::com_ptr<ID2D1GradientStopCollection> collection;
+        THROW_IF_FAILED(dc->CreateGradientStopCollection(stops, UINT32(std::size(stops)), collection.put()));
+        THROW_IF_FAILED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0, 0}, {0, 1}), collection.get(),
+                                                      scrim_.put()));
+    }
+    if (!dashes_) {
+        wil::com_ptr<ID2D1Factory> factory;
+        dc->GetFactory(factory.put());
+        factory->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+                                                               D2D1_LINE_JOIN_MITER, 10, D2D1_DASH_STYLE_DASH),
+                                   nullptr, 0, dashes_.put());
+    }
     const UINT dpi = UINT(scale_ * 96.0f + 0.5f);
     if (titleFormat_ && formatsDpi_ == dpi)
         return;
     formatsDpi_ = dpi;
+    dwrite_ = dwrite;
+    texts_.clear();  // los textos maquetados dependen de los formatos
     const wchar_t* textFont = PickFont(dwrite, {L"Segoe UI Variable Text", L"Segoe UI"});
+    const wchar_t* displayFont = PickFont(dwrite, {L"Segoe UI Variable Display", L"Segoe UI"});
     const wchar_t* iconFont = PickFont(dwrite, {L"Segoe Fluent Icons", L"Segoe MDL2 Assets"});
     const auto make = [&](wil::com_ptr<IDWriteTextFormat>& format, const wchar_t* family, DWRITE_FONT_WEIGHT weight,
-                          float size, bool wrap) {
+                          float size, bool wrap, bool centered = false) {
         format.reset();
         THROW_IF_FAILED(dwrite->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                                                  px(size), L"es-es", format.put()));
         format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        if (centered)
+            format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         if (!wrap) {
             format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
@@ -274,13 +352,17 @@ void Overlay::ensureResources(ID2D1DeviceContext* dc, IDWriteFactory* dwrite) co
         }
     };
     make(titleFormat_, textFont, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5f, false);
-    make(subtitleFormat_, textFont, DWRITE_FONT_WEIGHT_NORMAL, 12.0f, false);
+    make(headFormat_, displayFont, DWRITE_FONT_WEIGHT_SEMI_BOLD, 18.0f, false);
     make(smallFormat_, textFont, DWRITE_FONT_WEIGHT_NORMAL, 12.0f, false);
+    make(captionFormat_, textFont, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f, false);
+    make(bodyFormat_, textFont, DWRITE_FONT_WEIGHT_NORMAL, 13.0f, false);
+    make(buttonFormat_, textFont, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f, false);
     make(valueFormat_, textFont, DWRITE_FONT_WEIGHT_NORMAL, 13.0f, true);
-    make(iconFormat_, iconFont, DWRITE_FONT_WEIGHT_NORMAL, 18.0f, false);
-    iconFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-    make(rowIconFormat_, iconFont, DWRITE_FONT_WEIGHT_NORMAL, 16.0f, false);
-    rowIconFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    make(cameraFormat_, textFont, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0f, true);
+    make(hintFormat_, textFont, DWRITE_FONT_WEIGHT_NORMAL, 15.0f, true, true);
+    make(iconFormat_, iconFont, DWRITE_FONT_WEIGHT_NORMAL, 18.0f, false, true);
+    make(rowIconFormat_, iconFont, DWRITE_FONT_WEIGHT_NORMAL, 16.0f, false, true);
+    make(bigIconFormat_, iconFont, DWRITE_FONT_WEIGHT_NORMAL, 44.0f, false, true);
 }
 
 void Overlay::fill(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float radius, UINT32 rgb, float alpha) const {
@@ -291,47 +373,138 @@ void Overlay::fill(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float radius
         dc->FillRectangle(rect, brush_.get());
 }
 
-void Overlay::text(ID2D1DeviceContext* dc, const std::wstring& value, IDWriteTextFormat* format, const D2D1_RECT_F& rect,
-                   UINT32 rgb, float alpha) const {
+// Borde interior de 1 px, como las superficies de Windows 11.
+void Overlay::stroke(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float radius, UINT32 rgb, float alpha) const {
     brush_->SetColor(D2D1::ColorF(rgb, alpha));
-    dc->DrawText(value.c_str(), UINT32(value.size()), format, rect, brush_.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    dc->DrawRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(rect.left + 0.5f, rect.top + 0.5f, rect.right - 0.5f, rect.bottom - 0.5f), radius, radius),
+        brush_.get(), 1.0f);
 }
 
-// Panel de información, al estilo de Configuración de Windows 11: cabecera con el nombre y la posición,
-// y tarjetas agrupadas (superficie elevada, borde fino, esquinas de 8 px) con un icono por fila.
-void Overlay::drawInfo(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const InfoModel& info) const {
+// Sombra suave y barata: anillos concéntricos cada vez más tenues, algo caídos. Sin efectos ni texturas intermedias.
+void Overlay::shadow(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float radius, float alpha) const {
+    constexpr int kLayers = 6;
+    brush_->SetColor(D2D1::ColorF(0x000000, alpha / kLayers));
+    for (int i = 1; i <= kLayers; ++i) {
+        const float grow = px(1.6f) * float(i);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rect.left - grow, rect.top - grow + px(3), rect.right + grow,
+                                                               rect.bottom + grow + px(3)),
+                                                   radius + grow, radius + grow),
+                                 brush_.get());
+    }
+}
+
+void Overlay::surface(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float radius, float alpha, float shadowAlpha) const {
+    shadow(dc, rect, radius, shadowAlpha * alpha);
+    fill(dc, rect, radius, kSurface, 0.97f * alpha);
+    stroke(dc, rect, radius, kText, 0.09f * alpha);
+}
+
+// Devuelve una referencia válida solo hasta la siguiente llamada (el vector puede crecer).
+const Overlay::TextEntry& Overlay::entry(std::wstring_view value, IDWriteTextFormat* format, float width, float height,
+                                         bool paragraph) const {
+    width = std::max(width, 0.0f);
+    height = std::max(height, 0.0f);
+    for (TextEntry& e : texts_) {
+        if (e.format == format && e.paragraph == paragraph && std::fabs(e.width - width) < 0.01f &&
+            std::fabs(e.height - height) < 0.01f && e.text == value) {
+            e.used = frame_;
+            return e;
+        }
+    }
+    TextEntry e{format, width, height, paragraph, std::wstring(value), nullptr, {}, frame_};
+    if (SUCCEEDED(dwrite_->CreateTextLayout(e.text.c_str(), UINT32(e.text.size()), format, width, height, e.layout.put()))) {
+        if (paragraph) {  // párrafo con ajuste de línea, desde arriba
+            e.layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            e.layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        }
+        e.layout->GetMetrics(&e.metrics);
+    }
+    texts_.push_back(std::move(e));
+    return texts_.back();
+}
+
+void Overlay::text(ID2D1DeviceContext* dc, std::wstring_view value, IDWriteTextFormat* format, const D2D1_RECT_F& rect,
+                   UINT32 rgb, float alpha) const {
+    const TextEntry& e = entry(value, format, rect.right - rect.left, rect.bottom - rect.top);
+    if (!e.layout)
+        return;
+    brush_->SetColor(D2D1::ColorF(rgb, alpha));
+    dc->DrawTextLayout(D2D1::Point2F(rect.left, rect.top), e.layout.get(), brush_.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+float Overlay::lineWidth(std::wstring_view value, IDWriteTextFormat* format, float height) const {
+    return entry(value, format, kWide, height).metrics.widthIncludingTrailingWhitespace;
+}
+
+float Overlay::line(ID2D1DeviceContext* dc, std::wstring_view value, IDWriteTextFormat* format, float x, float top, float bottom,
+                    UINT32 rgb, float alpha) const {
+    const TextEntry& e = entry(value, format, kWide, bottom - top);
+    if (!e.layout)
+        return 0;
+    brush_->SetColor(D2D1::ColorF(rgb, alpha));
+    dc->DrawTextLayout(D2D1::Point2F(x, top), e.layout.get(), brush_.get());
+    return e.metrics.widthIncludingTrailingWhitespace;
+}
+
+void Overlay::glyph(ID2D1DeviceContext* dc, const wchar_t* value, IDWriteTextFormat* format, const D2D1_RECT_F& rect,
+                    float alpha, float scale) const {
+    if (scale == 1.0f) {
+        text(dc, value, format, rect, kText, alpha);
+        return;
+    }
+    D2D1_MATRIX_3X2_F before;
+    dc->GetTransform(&before);
+    dc->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale, D2D1::Point2F((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2)) *
+                     *D2D1::Matrix3x2F::ReinterpretBaseType(&before));
+    text(dc, value, format, rect, kText, alpha);
+    dc->SetTransform(before);
+}
+
+// Botón de icono sin fondo: se ilumina al pasar el ratón y se hunde (icono más pequeño y tenue) al pulsarlo.
+void Overlay::iconButton(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, UiAction action, const wchar_t* value, float alpha,
+                         float textAlpha) const {
+    const float h = hover(action), p = press(action);
+    const float glow = 0.09f * h - 0.035f * p;
+    if (glow > 0.002f)
+        fill(dc, rect, px(6), kText, glow * alpha);
+    glyph(dc, value, iconFormat_.get(), rect, (0.86f + 0.10f * h) * (1 - 0.28f * p) * textAlpha, 1 - 0.10f * p);
+}
+
+void Overlay::tooltip(ID2D1DeviceContext* dc, const wchar_t* label, const D2D1_RECT_F& anchor, bool above, float alpha) const {
+    const float h = px(28), w = lineWidth(label, smallFormat_.get(), h) + px(20);
+    const float drift = (1 - EaseOut(alpha)) * px(4);
+    const float limit = (above ? contentWidth() : width_) - px(6) - w;
+    const float left = std::clamp((anchor.left + anchor.right) / 2 - w / 2, px(6), std::max(px(6), limit));
+    const float top = above ? anchor.top - px(8) - h + drift : anchor.bottom + px(8) - drift;
+    const D2D1_RECT_F r = D2D1::RectF(left, top, left + w, top + h);
+    surface(dc, r, px(5), alpha, 0.24f);
+    line(dc, label, smallFormat_.get(), r.left + px(10), r.top, r.bottom, kText, 0.95f * alpha);
+}
+
+// Panel de información, al estilo de Configuración de Windows 11: tarjetas agrupadas con un icono por fila.
+// No tiene fondo propio: como las barras, deja ver el de la ventana (Mica, o el negro de la pantalla completa), y
+// sus tarjetas son superficies translúcidas con borde fino, alineadas con el margen de los botones de las barras.
+// La imagen se recorta en su borde (Scene::right), así que nunca asoma por debajo.
+void Overlay::drawInfo(ID2D1DeviceContext* dc, const InfoModel& info) const {
     const D2D1_RECT_F panel = panelRect();
-    fill(dc, panel, 0, 0x202020, 1.0f);
     dc->PushAxisAlignedClip(panel, D2D1_ANTIALIAS_MODE_ALIASED);
-    const float left = panel.left + px(16), right = panel.right - px(16);
+    const float left = panel.left + px(kPanelGap), right = panel.right - px(kMargin);
+    const float appear = infoOpen();  // se funde mientras desliza
     bool drawing = true;
 
     // Texto con ajuste de línea en (x, y); devuelve su alto.
-    const auto paragraph = [&](const std::wstring& value, IDWriteTextFormat* format, float x, float y, float w, float alpha,
-                               DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL, float size = 0) {
-        wil::com_ptr<IDWriteTextLayout> layout;
-        if (value.empty() || FAILED(dwrite->CreateTextLayout(value.c_str(), UINT32(value.size()), format, w, px(400), layout.put())))
+    const auto paragraph = [&](const std::wstring& value, IDWriteTextFormat* format, float x, float y, float w, float alpha) {
+        if (value.empty())
             return 0.0f;
-        const DWRITE_TEXT_RANGE all{0, UINT32(value.size())};
-        layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        layout->SetFontWeight(weight, all);
-        if (size > 0)
-            layout->SetFontSize(px(size), all);
-        DWRITE_TEXT_METRICS metrics{};
-        layout->GetMetrics(&metrics);
+        const TextEntry& e = entry(value, format, w, px(400), true);
+        if (!e.layout)
+            return 0.0f;
         if (drawing) {
-            brush_->SetColor(D2D1::ColorF(kText, alpha));
-            dc->DrawTextLayout(D2D1::Point2F(x, y), layout.get(), brush_.get());
+            brush_->SetColor(D2D1::ColorF(kText, alpha * appear));
+            dc->DrawTextLayout(D2D1::Point2F(x, y), e.layout.get(), brush_.get());
         }
-        return metrics.height;
-    };
-    const auto measure = [&](const std::wstring& value) {
-        wil::com_ptr<IDWriteTextLayout> layout;
-        DWRITE_TEXT_METRICS metrics{};
-        if (SUCCEEDED(dwrite->CreateTextLayout(value.c_str(), UINT32(value.size()), smallFormat_.get(), px(1000), px(20), layout.put())))
-            layout->GetMetrics(&metrics);
-        return metrics.widthIncludingTrailingWhitespace;
+        return e.metrics.height;
     };
     // Tarjeta: una pasada sin dibujar mide el contenido; luego la superficie y el contenido encima.
     const auto card = [&](float top, auto&& content) {
@@ -339,19 +512,17 @@ void Overlay::drawInfo(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Inf
         const float bottom = content(top);
         drawing = true;
         const D2D1_RECT_F r = D2D1::RectF(left, top, right, bottom);
-        fill(dc, r, px(8), 0x2B2B2B, 1.0f);
-        brush_->SetColor(D2D1::ColorF(kText, 0.08f));
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), px(8), px(8)),
-                                 brush_.get(), 1.0f);
+        fill(dc, r, px(8), kText, kCardFill * appear);
+        stroke(dc, r, px(8), kText, kCardStroke * appear);
         return content(top);
     };
     const auto divider = [&](float y) {
         if (drawing)
-            fill(dc, D2D1::RectF(left, y, right, y + 1), 0, 0x000000, 0.35f);
+            fill(dc, D2D1::RectF(left + 1, y, right - 1, y + 1), 0, kText, kCardStroke * appear);
     };
-    const auto icon = [&](const wchar_t* glyph, float top, float h) {
+    const auto icon = [&](const wchar_t* value, float top, float h) {
         if (drawing)
-            text(dc, glyph, rowIconFormat_.get(), D2D1::RectF(left + px(14), top, left + px(40), top + h), kText, 0.85f);
+            text(dc, value, rowIconFormat_.get(), D2D1::RectF(left + px(14), top, left + px(40), top + h), kText, 0.85f * appear);
     };
     const float textLeft = left + px(52), textW = right - px(16) - textLeft;
     // Fila: icono a la izquierda; etiqueta tenue y valor debajo.
@@ -371,14 +542,15 @@ void Overlay::drawInfo(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Inf
         return y;
     };
     const auto caption = [&](i18n::S s, float y) {
-        return y + px(16) + paragraph(i18n::Text(s), smallFormat_.get(), left + px(2), y + px(16), right - left, 0.9f,
-                                      DWRITE_FONT_WEIGHT_SEMI_BOLD) + px(8);
+        return y + px(16) + paragraph(i18n::Text(s), captionFormat_.get(), left + px(2), y + px(16), right - left, 0.9f) + px(8);
     };
 
     // Sin cabecera (el nombre ya está en la barra de título): la posición en la carpeta, a la derecha del primer rótulo.
-    float y = panel.top - px(4);
+    // En ventana el primer rótulo queda pegado a la barra de título; en pantalla completa, bajo la barra flotante.
+    const float start = panel.top + (titleBar_ ? -px(8) : px(kBarTop) - px(8)) - infoScroll_;
+    float y = start;
     if (!info.position.empty()) {
-        const float w = measure(info.position);
+        const float w = lineWidth(info.position, smallFormat_.get(), px(20));
         paragraph(info.position, smallFormat_.get(), right - px(2) - w, y + px(16), w + px(2), 0.62f);
     }
 
@@ -391,16 +563,13 @@ void Overlay::drawInfo(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Inf
     if (!camera && info.exifRead) {  // estado vacío: icono tenue y aviso, sin tarjeta
         y = caption(i18n::S::RowCamera, y);
         const float h = px(64);
-        brush_->SetColor(D2D1::ColorF(kText, 0.10f));
+        brush_->SetColor(D2D1::ColorF(kText, 0.12f * appear));
         const D2D1_RECT_F r = D2D1::RectF(left + 0.5f, y + 0.5f, right - 0.5f, y + h - 0.5f);
-        wil::com_ptr<ID2D1StrokeStyle> dashes;
-        wil::com_ptr<ID2D1Factory> factory;
-        dc->GetFactory(factory.put());
-        factory->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
-                                                               D2D1_LINE_JOIN_MITER, 10, D2D1_DASH_STYLE_DASH), nullptr, 0, dashes.put());
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(r, px(8), px(8)), brush_.get(), 1.0f, dashes.get());
-        text(dc, L"", rowIconFormat_.get(), D2D1::RectF(left + px(14), y, left + px(40), y + h), kText, 0.45f);
-        text(dc, i18n::Text(i18n::S::NoCamera), smallFormat_.get(), D2D1::RectF(textLeft, y, right - px(16), y + h), kText, 0.55f);
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(r, px(8), px(8)), brush_.get(), 1.0f, dashes_.get());
+        text(dc, L"", rowIconFormat_.get(), D2D1::RectF(left + px(14), y, left + px(40), y + h), kText, 0.45f * appear);
+        text(dc, i18n::Text(i18n::S::NoCamera), smallFormat_.get(), D2D1::RectF(textLeft, y, right - px(16), y + h), kText,
+             0.55f * appear);
+        y += h;
     }
     if (camera) {
         y = caption(i18n::S::RowCamera, y);
@@ -408,7 +577,7 @@ void Overlay::drawInfo(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Inf
             float yy = top;
             if (!info.camera.empty() || !info.lens.empty()) {  // cámara en grande y objetivo debajo
                 const float t = yy + px(12);
-                float h = paragraph(info.camera, valueFormat_.get(), textLeft, t, textW, 0.96f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14);
+                float h = paragraph(info.camera, cameraFormat_.get(), textLeft, t, textW, 0.96f);
                 h += paragraph(info.lens, smallFormat_.get(), textLeft, t + h + px(1), textW, 0.62f) + px(1);
                 icon(L"", t, h);
                 yy = t + h + px(10);
@@ -417,7 +586,7 @@ void Overlay::drawInfo(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Inf
                 const float chipH = px(26), gap = px(6);
                 float x = left + px(16), cy = yy + (yy > top ? 0 : px(12));
                 for (const auto& chip : info.exposure) {
-                    const float w = measure(chip) + px(18);
+                    const float w = lineWidth(chip, smallFormat_.get(), chipH) + px(18);
                     if (x > left + px(16) && x + w > right - px(16)) {
                         x = left + px(16);
                         cy += chipH + gap;
@@ -426,103 +595,256 @@ void Overlay::drawInfo(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Inf
                     x += w + gap;
                     if (!drawing)
                         continue;
-                    fill(dc, r, chipH / 2, kText, 0.06f);
-                    brush_->SetColor(D2D1::ColorF(kText, 0.10f));
-                    dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f),
-                                                               chipH / 2, chipH / 2), brush_.get(), 1.0f);
-                    text(dc, chip, smallFormat_.get(), D2D1::RectF(r.left + px(9), r.top, r.right, r.bottom), kText, 0.92f);
+                    fill(dc, r, chipH / 2, kText, 0.06f * appear);
+                    stroke(dc, r, chipH / 2, kText, 0.10f * appear);
+                    line(dc, chip, smallFormat_.get(), r.left + px(9), r.top, r.bottom, kText, 0.92f * appear);
                 }
                 yy = cy + chipH + px(12);
             }
             return rows(info.shot, yy, yy > top);
         });
     }
+    infoExtent_ = y + px(kMargin) - start;  // alto del contenido: lo que la rueda puede desplazar
     dc->PopAxisAlignedClip();
+}
+
+// Rueda sobre el panel: desplaza su contenido si no cabe (y nunca amplía la imagen de al lado).
+bool Overlay::onWheel(D2D1_POINT_2F p, float notches) {
+    const D2D1_RECT_F r = panelRect();
+    if (infoSlide_ <= 0 || p.x < r.left || p.x >= r.right || p.y < r.top || p.y >= r.bottom)
+        return false;
+    infoScrollTarget_ -= notches * px(72);
+    return true;
+}
+
+// Sin imagen: icono, indicación y un botón de abrir con el color de énfasis.
+void Overlay::drawEmpty(ID2D1DeviceContext* dc) const {
+    const float top = contentTop(), bottom = height_ - contentBottom();
+    const float cx = width_ / 2;
+    const bool roomy = bottom - top >= px(230);
+    float y = (top + bottom) / 2 - (roomy ? px(92) : px(48));
+    if (roomy) {
+        text(dc, L"", bigIconFormat_.get(), D2D1::RectF(cx - px(48), y, cx + px(48), y + px(72)), kText, 0.26f);
+        y += px(84);
+    }
+    const float hintW = std::min(width_ - px(32), px(520));
+    text(dc, i18n::Text(i18n::S::Hint), hintFormat_.get(), D2D1::RectF(cx - hintW / 2, y, cx + hintW / 2, y + px(44)), kText, 0.78f);
+    y += px(56);
+
+    const wchar_t* label = i18n::Text(i18n::S::HelpOpen);
+    const float h = px(34), labelW = lineWidth(label, buttonFormat_.get(), h);
+    const float w = px(14) + px(18) + px(8) + labelW + px(18);
+    const D2D1_RECT_F r = D2D1::RectF(cx - w / 2, y, cx + w / 2, y + h);
+    openRect_ = r;
+    const float hot = hover(UiAction::Open), down = press(UiAction::Open);
+    fill(dc, r, px(5), accent_, 1.0f);
+    if (hot > 0.002f)
+        fill(dc, r, px(5), kText, 0.14f * hot * (1 - down));
+    if (down > 0.002f)
+        fill(dc, r, px(5), 0x000000, 0.14f * down);
+    const float ink = 0.92f - 0.25f * down;
+    text(dc, L"", rowIconFormat_.get(), D2D1::RectF(r.left + px(14), r.top, r.left + px(32), r.bottom), 0x000000, ink);
+    line(dc, label, buttonFormat_.get(), r.left + px(40), r.top, r.bottom, 0x000000, ink);
+}
+
+namespace {
+// «→  Espacio  AvPág» → tres teclas; «F / F11, Esc» → teclas con sus separadores.
+template <class Piece>
+std::vector<Piece> SplitKeys(std::wstring_view s) {
+    std::vector<Piece> pieces;
+    std::wstring current;
+    const auto flush = [&] {
+        while (!current.empty() && current.back() == L' ')
+            current.pop_back();
+        if (!current.empty())
+            pieces.push_back({current, true});
+        current.clear();
+    };
+    for (size_t i = 0; i < s.size();) {
+        if (s.compare(i, 3, L" / ") == 0) {
+            flush();
+            pieces.push_back({L"/", false});
+            i += 3;
+        } else if (s.compare(i, 2, L", ") == 0) {
+            flush();
+            i += 2;
+        } else if (s[i] == L'、') {
+            flush();
+            ++i;
+        } else if (s.compare(i, 2, L"  ") == 0) {
+            flush();
+            while (i < s.size() && s[i] == L' ')
+                ++i;
+        } else {
+            current += s[i++];
+        }
+    }
+    flush();
+    return pieces;
+}
+}  // namespace
+
+// Atajos de teclado: tarjeta centrada sobre un velo, con cada tecla dibujada como una tecla.
+void Overlay::drawHelp(ID2D1DeviceContext* dc) const {
+    using S = i18n::S;
+    static const std::pair<S, S> rows[] = {
+        {S::KeyNext, S::HelpNext},         {S::KeyPrev, S::HelpPrev},         {S::KeyHomeEnd, S::HelpHomeEnd},
+        {S::KeyWheel, S::HelpZoom},        {S::KeyDrag, S::HelpMove},         {S::KeyDouble, S::HelpFit},
+        {S::KeyRotate, S::HelpRotate},     {S::KeyFull, S::HelpFull},         {S::KeyInfo, S::HelpInfo},
+        {S::KeyDelete, S::HelpDelete},     {S::KeyOpen, S::HelpOpen},         {S::KeyHelp, S::HelpHelp},
+    };
+    if (helpKeys_.empty()) {
+        for (const auto& [keys, action] : rows)
+            helpKeys_.push_back(SplitKeys<KeyPiece>(i18n::Text(keys)));
+    }
+    const float v = helpAlpha_, e = EaseOut(v);
+    fill(dc, D2D1::RectF(0, 0, width_, height_), 0, 0x000000, 0.45f * v);
+
+    const float rowH = px(30), pad = px(24);
+    const float cardW = px(480), cardH = px(62) + rowH * float(std::size(rows)) + px(14);
+    // Si no cabe en la ventana se reduce entera; al aparecer crece un poco desde el centro.
+    const float fit = std::min({1.0f, (width_ - px(24)) / cardW, (height_ - px(24)) / cardH});
+    const float zoom = std::max(0.1f, fit) * (0.95f + 0.05f * e);
+    dc->SetTransform(D2D1::Matrix3x2F::Scale(zoom, zoom, D2D1::Point2F(width_ / 2, height_ / 2)));
+    const D2D1_RECT_F card = D2D1::RectF((width_ - cardW) / 2, (height_ - cardH) / 2, (width_ + cardW) / 2, (height_ + cardH) / 2);
+    surface(dc, card, px(10), v, 0.45f);
+    line(dc, i18n::Text(S::HelpTitle), headFormat_.get(), card.left + pad, card.top + px(12), card.top + px(56), kText, 0.96f * v);
+
+    const float chipH = px(22), gap = px(6);
+    float y = card.top + px(62);
+    for (size_t i = 0; i < std::size(rows); ++i, y += rowH) {
+        if (i > 0)
+            fill(dc, D2D1::RectF(card.left + pad, y, card.right - pad, y + 1), 0, kText, 0.05f * v);
+        const auto& pieces = helpKeys_[i];
+        const auto pieceWidth = [&](const KeyPiece& piece) {
+            const float w = lineWidth(piece.text, smallFormat_.get(), chipH);
+            return piece.key ? std::max(chipH, w + px(14)) : w;
+        };
+        float total = 0;
+        for (const KeyPiece& piece : pieces)
+            total += pieceWidth(piece) + gap;
+        float x = card.right - pad - (total - gap);
+        text(dc, i18n::Text(rows[i].second), bodyFormat_.get(), D2D1::RectF(card.left + pad, y, x - px(12), y + rowH), kText, 0.92f * v);
+        const float top = y + (rowH - chipH) / 2;
+        for (const KeyPiece& piece : pieces) {
+            const float w = pieceWidth(piece);
+            if (piece.key) {
+                const D2D1_RECT_F r = D2D1::RectF(x, top, x + w, top + chipH);
+                fill(dc, r, px(4), kText, 0.07f * v);
+                stroke(dc, r, px(4), kText, 0.11f * v);
+                const float textW = lineWidth(piece.text, smallFormat_.get(), chipH);
+                line(dc, piece.text, smallFormat_.get(), x + (w - textW) / 2, top, top + chipH, kText, 0.95f * v);
+            } else {
+                line(dc, piece.text, smallFormat_.get(), x, top, top + chipH, kText, 0.45f * v);
+            }
+            x += w + gap;
+        }
+    }
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
 }
 
 void Overlay::draw(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const OverlayModel& model, double now) const {
     ensureResources(dc, dwrite);
+    ++frame_;
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
     const float a = chromeAlpha_;
-    const Hit hover = mouseInside_ ? hitTest(mouse_) : Hit{};
 
-    // Barra de carga: siempre visible (aunque la interfaz esté oculta) si la carga se alarga.
+    // Barra de carga: siempre visible (aunque la interfaz esté oculta) si la carga se alarga. Un tramo que
+    // acelera, se alarga a mitad de camino y frena.
     if (loadingSince_ >= 0 && now - loadingSince_ > kLoadingDelay) {
-        const float y = titleBar_ ? titleHeight_ : a > 0.01f ? px(kBarTop) * a : 0;
-        const float t = float(std::fmod(now - loadingSince_, 1.2) / 1.2);
-        const float w = width_ * 0.3f;
-        const float x = -w + (width_ + w) * t;
-        fill(dc, D2D1::RectF(std::max(0.0f, x), y, std::min(width_, x + w), y + px(3)), 0, kAccent, 0.9f);
+        const float age = float(now - loadingSince_ - kLoadingDelay);
+        const float t = std::fmod(age, 1.5f) / 1.5f;
+        const float w = width_ * (0.12f + 0.26f * std::sin(t * kPi));
+        const float x = -w + (width_ + w) * (t * t * (3 - 2 * t));
+        const float y = titleBar_ ? titleHeight_ : 0;
+        fill(dc, D2D1::RectF(std::max(0.0f, x), y, std::min(width_, x + w), y + px(2.5f)), 0, accent_,
+             0.95f * std::min(1.0f, age / 0.15f));
     }
 
-    // Botones laterales anterior / siguiente.
+    if (!model.hasImage)
+        drawEmpty(dc);
+    else
+        openRect_ = {};
+
+    // Botones laterales anterior / siguiente: entran deslizando desde su borde.
     for (int side = 0; side < 2; ++side) {
-        if (navAlpha_[side] <= 0.01f)
+        const float v = navAlpha_[side];
+        if (v <= 0.01f)
             continue;
-        const D2D1_RECT_F r = navRect(side);
-        const bool hot = hover.action == (side == 0 ? UiAction::Previous : UiAction::Next);
-        fill(dc, r, px(8), hot ? 0x383838 : 0x2B2B2B, (hot ? 0.96f : 0.85f) * navAlpha_[side]);
-        brush_->SetColor(D2D1::ColorF(kText, 0.10f * navAlpha_[side]));  // borde de 1 px, como las superficies de Windows 11
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), px(8), px(8)),
-                                 brush_.get(), 1.0f);
-        text(dc, side == 0 ? L"" : L"", iconFormat_.get(), r, kText, navAlpha_[side]);
+        const UiAction action = side == 0 ? UiAction::Previous : UiAction::Next;
+        const float h = hover(action), p = press(action);
+        const float dx = (1 - EaseOut(v)) * px(10) * (side == 0 ? -1.0f : 1.0f);
+        D2D1_RECT_F r = navRect(side);
+        r.left += dx;
+        r.right += dx;
+        shadow(dc, r, px(8), 0.22f * v);
+        fill(dc, r, px(8), kSurface, (0.82f + 0.14f * h) * v);
+        const float glow = 0.08f * h - 0.04f * p;
+        if (glow > 0.002f)
+            fill(dc, r, px(8), kText, glow * v);
+        stroke(dc, r, px(8), kText, 0.10f * v);
+        glyph(dc, side == 0 ? L"" : L"", iconFormat_.get(), r, (0.82f + 0.18f * h) * (1 - 0.28f * p) * v,
+              1 - 0.12f * p);
     }
 
-    if (infoSlide_ > 0 && model.hasImage)
-        drawInfo(dc, dwrite, model.info);
+    if (infoSlide_ > 0 && model.hasImage && model.info)
+        drawInfo(dc, *model.info);
 
     // Barras superior (controles, nombre, ventana) e inferior (datos, zoom, pantalla completa): en ventana,
-    // siempre visibles sobre Mica y reservando su espacio; en pantalla completa, flotantes y con fundido.
+    // siempre visibles sobre Mica y reservando su espacio; en pantalla completa, flotantes sobre un degradado,
+    // con fundido y un pequeño deslizamiento.
     const float barAlpha = titleBar_ ? 1.0f : a;
     if (barAlpha > 0.01f) {
         const float textAlpha = barAlpha * (titleBar_ && !active_ ? 0.55f : 1.0f);
         const D2D1_RECT_F bar = barRect(), footer = footerRect();
+        const float areaW = titleBar_ ? width_ : contentWidth();
+        const float slide = titleBar_ ? 0 : (1 - EaseOut(a)) * px(8);
         if (!titleBar_) {
-            fill(dc, bar, 0, kChrome, 0.82f * a);
-            fill(dc, footer, 0, kChrome, 0.82f * a);
+            scrim_->SetOpacity(a);
+            const float topH = bar.bottom * 2.4f, bottomH = px(kBar) * 2.0f;
+            scrim_->SetStartPoint(D2D1::Point2F(0, 0));
+            scrim_->SetEndPoint(D2D1::Point2F(0, topH));
+            dc->FillRectangle(D2D1::RectF(0, 0, width_, topH), scrim_.get());  // a todo el ancho: sin costura con el panel
+            scrim_->SetStartPoint(D2D1::Point2F(0, height_));
+            scrim_->SetEndPoint(D2D1::Point2F(0, height_ - bottomH));
+            dc->FillRectangle(D2D1::RectF(0, height_ - bottomH, width_, height_), scrim_.get());
         }
 
-        // Nombre centrado en la ventana (se desplaza lo justo si no cabe).
+        dc->SetTransform(D2D1::Matrix3x2F::Translation(0, -slide));
+        // Nombre centrado (se desplaza lo justo si no cabe).
         {
-            const std::wstring title = model.hasImage ? model.title : L"Visor";
+            const std::wstring_view title = model.hasImage ? std::wstring_view(model.title) : std::wstring_view(L"Visor");
             const float left = buttonRect(Buttons().size() - 1).right + px(14);
-            const float right = (titleBar_ ? captionLeft_ : width_ - px(kMargin)) - px(14);
-            wil::com_ptr<IDWriteTextLayout> layout;
-            if (right > left && SUCCEEDED(dwrite->CreateTextLayout(title.c_str(), UINT32(title.size()), titleFormat_.get(),
-                                                                   right - left, bar.bottom, layout.put()))) {
-                DWRITE_TEXT_METRICS metrics{};
-                layout->GetMetrics(&metrics);
-                const float nameW = std::min(metrics.widthIncludingTrailingWhitespace, right - left);
-                const float nameLeft = std::clamp(width_ / 2 - nameW / 2, left, right - nameW);
-                text(dc, title, titleFormat_.get(), D2D1::RectF(nameLeft, titleInset_, nameLeft + nameW + px(2), bar.bottom), kText,
-                     0.96f * textAlpha);
+            const float right = (titleBar_ ? captionLeft_ : areaW - px(kMargin)) - px(14);
+            if (right > left) {
+                const TextEntry& e = entry(title, titleFormat_.get(), right - left, bar.bottom - titleInset_);
+                if (e.layout) {
+                    const float nameW = std::min(e.metrics.widthIncludingTrailingWhitespace, right - left);
+                    const float nameLeft = std::clamp(areaW / 2 - nameW / 2, left, right - nameW);
+                    brush_->SetColor(D2D1::ColorF(kText, 0.96f * textAlpha));
+                    dc->DrawTextLayout(D2D1::Point2F(nameLeft, titleInset_), e.layout.get(), brush_.get());
+                }
             }
         }
-
-        const auto button = [&](const D2D1_RECT_F& r, bool hot, const wchar_t* glyph,
-                                UINT32 hotColor = kText, float hotAlpha = 0.1f) {
-            if (hot)
-                fill(dc, r, px(6), hotColor, hotAlpha * barAlpha);
-            text(dc, glyph, iconFormat_.get(), r, kText, 0.92f * textAlpha);
-        };
-        for (size_t i = 0; i < Buttons().size(); ++i)
-            button(buttonRect(i), hover.action == Buttons()[i].action, Buttons()[i].glyph);
+        for (size_t i = 0; i < Buttons().size(); ++i) {
+            const D2D1_RECT_F r = buttonRect(i);
+            if (Buttons()[i].action == UiAction::Info && infoSlide_ > 0) {
+                // Panel abierto: el botón queda marcado, con una raya del color de énfasis debajo del icono.
+                const float open = infoOpen(), cx = (r.left + r.right) / 2;
+                fill(dc, r, px(6), kText, 0.05f * open * barAlpha);
+                fill(dc, D2D1::RectF(cx - px(8) * open, r.bottom - px(4.5f), cx + px(8) * open, r.bottom - px(2)), px(1.25f), accent_,
+                     open * textAlpha);
+            }
+            iconButton(dc, r, Buttons()[i].action, Buttons()[i].glyph, barAlpha, textAlpha);
+        }
 
         // Barra inferior: datos de la imagen a la izquierda; zoom y pantalla completa a la derecha.
+        dc->SetTransform(D2D1::Matrix3x2F::Translation(0, slide));
         if (model.hasImage) {
             const D2D1_RECT_F fs = fullscreenRect();
-            const auto measure = [&](const std::wstring& value) {
-                wil::com_ptr<IDWriteTextLayout> layout;
-                DWRITE_TEXT_METRICS metrics{};
-                if (SUCCEEDED(dwrite->CreateTextLayout(value.c_str(), UINT32(value.size()), smallFormat_.get(), px(2000),
-                                                       footer.bottom - footer.top, layout.put())))
-                    layout->GetMetrics(&metrics);
-                return metrics.widthIncludingTrailingWhitespace;
-            };
-            const float zoomW = measure(model.zoom);
+            const float zoomW = lineWidth(model.zoom, smallFormat_.get(), footer.bottom - footer.top);
             const float zoomLeft = fs.left - px(8) - zoomW;
-            text(dc, model.zoom, smallFormat_.get(), D2D1::RectF(zoomLeft, footer.top, fs.left - px(6), footer.bottom), kText,
-                 0.85f * textAlpha);
+            line(dc, model.zoom, smallFormat_.get(), zoomLeft, footer.top, footer.bottom, kText, 0.85f * textAlpha);
 
             // Control de zoom (escala logarítmica): pista, tramo recorrido, marca del 100 % y tirador.
             const D2D1_RECT_F sl = zoomSliderRect();
@@ -532,78 +854,57 @@ void Overlay::draw(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Overlay
                 const float half = px(kSliderThumb) / 2, cy = (sl.top + sl.bottom) / 2;
                 const float x0 = sl.left + half, x1 = sl.right - half;
                 const float tx = x0 + (x1 - x0) * std::clamp(model.zoomT, 0.0f, 1.0f);
-                const bool active = hover.action == UiAction::ZoomSlider;
-                fill(dc, D2D1::RectF(x0, cy - px(2), x1, cy + px(2)), px(2), kText, 0.35f * textAlpha);
-                fill(dc, D2D1::RectF(x0, cy - px(2), tx, cy + px(2)), px(2), kAccent, textAlpha);
+                const float sh = hover(UiAction::ZoomSlider), sp = press(UiAction::ZoomSlider);
+                fill(dc, D2D1::RectF(x0, cy - px(2), x1, cy + px(2)), px(2), kText, (0.30f + 0.08f * sh) * textAlpha);
+                fill(dc, D2D1::RectF(x0, cy - px(2), tx, cy + px(2)), px(2), accent_, textAlpha);
                 if (model.zoom100T >= 0 && model.zoom100T <= 1) {
                     const float mx = x0 + (x1 - x0) * model.zoom100T;
-                    fill(dc, D2D1::RectF(mx - 0.5f, cy - px(7), mx + 0.5f, cy - px(4)), 0, kText, 0.5f * textAlpha);
+                    fill(dc, D2D1::RectF(mx - 0.5f, cy - px(8), mx + 0.5f, cy - px(4.5f)), 0, kText, 0.5f * textAlpha);
                 }
-                // Tirador de Windows 11: círculo exterior y punto de acento que crece al pasar el ratón.
-                fill(dc, D2D1::RectF(tx - half, cy - half, tx + half, cy + half), half, 0x454545, textAlpha);
-                const float dot = px(active ? 7.0f : 5.0f);
-                fill(dc, D2D1::RectF(tx - dot, cy - dot, tx + dot, cy + dot), dot, kAccent, textAlpha);
+                // Tirador de Windows 11: círculo exterior y punto de acento que crece al pasar el ratón y se
+                // encoge al arrastrarlo.
+                const D2D1_RECT_F thumb = D2D1::RectF(tx - half, cy - half, tx + half, cy + half);
+                fill(dc, thumb, half, 0x454545, textAlpha);
+                stroke(dc, thumb, half, kText, 0.10f * textAlpha);
+                const float dot = px(5.0f + 2.0f * sh - 2.5f * sp);
+                fill(dc, D2D1::RectF(tx - dot, cy - dot, tx + dot, cy + dot), dot, accent_, textAlpha);
             }
             text(dc, model.details, smallFormat_.get(),
                  D2D1::RectF(px(kMargin) + px(4), footer.top, std::max(px(kMargin), detailsRight - px(16)), footer.bottom), kText,
                  0.85f * textAlpha);
-            const bool hot = hover.action == UiAction::Fullscreen;
-            button(fs, hot, model.fullscreen ? L"" : L"");
-            if (hot) {
-                const std::wstring label = i18n::Text(i18n::S::Fullscreen);
-                const float w = px(8) + float(label.size()) * px(6.6f);
-                const D2D1_RECT_F pill = D2D1::RectF(fs.right - w, fs.top - px(34), fs.right, fs.top - px(8));
-                fill(dc, pill, px(6), 0x2B2B2B, 0.95f * barAlpha);
-                text(dc, label, smallFormat_.get(), D2D1::RectF(pill.left + px(8), pill.top, pill.right - px(4), pill.bottom), kText,
-                     0.95f * barAlpha);
-            }
+            iconButton(dc, fs, UiAction::Fullscreen, model.fullscreen ? L"" : L"", barAlpha, textAlpha);
         }
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
 
         // Etiqueta del botón bajo el cursor.
-        for (size_t i = 0; i < Buttons().size(); ++i) {
-            if (hover.action != Buttons()[i].action)
-                continue;
-            const std::wstring label = i18n::Text(Buttons()[i].label);
-            const D2D1_RECT_F r = buttonRect(i);
-            const float w = px(8) + float(label.size()) * px(6.6f);
-            const float left = std::max(px(6), (r.left + r.right) / 2 - w / 2);
-            const D2D1_RECT_F pill = D2D1::RectF(left, r.bottom + px(8), left + w, r.bottom + px(34));
-            fill(dc, pill, px(6), 0x2B2B2B, 0.95f * barAlpha);
-            text(dc, label, smallFormat_.get(), D2D1::RectF(pill.left + px(8), pill.top, pill.right - px(4), pill.bottom), kText,
-                 0.95f * barAlpha);
+        if (tipAlpha_ > 0.01f) {
+            if (tipAction_ == UiAction::Fullscreen && model.hasImage)
+                tooltip(dc, i18n::Text(i18n::S::Fullscreen), fullscreenRect(), true, tipAlpha_ * barAlpha);
+            for (size_t i = 0; i < Buttons().size(); ++i) {
+                if (Buttons()[i].action == tipAction_)
+                    tooltip(dc, i18n::Text(Buttons()[i].label), buttonRect(i), false, tipAlpha_ * barAlpha);
+            }
         }
     }
 
-    // Atajos de teclado.
-    if (helpVisible_) {
-        using S = i18n::S;
-        static const std::pair<S, S> rows[] = {
-            {S::KeyNext, S::HelpNext},         {S::KeyPrev, S::HelpPrev},         {S::KeyHomeEnd, S::HelpHomeEnd},
-            {S::KeyWheel, S::HelpZoom},        {S::KeyDrag, S::HelpMove},         {S::KeyDouble, S::HelpFit},
-            {S::KeyRotate, S::HelpRotate},     {S::KeyFull, S::HelpFull},         {S::KeyInfo, S::HelpInfo},
-            {S::KeyDelete, S::HelpDelete},     {S::KeyOpen, S::HelpOpen},         {S::KeyHelp, S::HelpHelp},
-        };
-        const float rowH = px(26);
-        const float cardW = px(440), cardH = px(56) + rowH * float(std::size(rows));
-        const D2D1_RECT_F card = D2D1::RectF((width_ - cardW) / 2, (height_ - cardH) / 2, (width_ + cardW) / 2, (height_ + cardH) / 2);
-        fill(dc, card, px(10), kChrome, 0.95f);
-        text(dc, i18n::Text(S::HelpTitle), titleFormat_.get(),
-             D2D1::RectF(card.left + px(20), card.top + px(10), card.right, card.top + px(40)), kText, 0.96f);
-        float y = card.top + px(46);
-        for (const auto& [keys, action] : rows) {
-            text(dc, i18n::Text(keys), smallFormat_.get(), D2D1::RectF(card.left + px(20), y, card.left + px(210), y + rowH), kAccent, 0.95f);
-            text(dc, i18n::Text(action), smallFormat_.get(), D2D1::RectF(card.left + px(215), y, card.right - px(16), y + rowH), kText, 0.9f);
-            y += rowH;
-        }
-    }
+    if (helpAlpha_ > 0.01f)
+        drawHelp(dc);
 
-    // Aviso emergente (p. ej. «enviado a la papelera»).
+    // Aviso emergente (p. ej. «enviado a la papelera»): sube desde abajo y se desvanece al retirarse.
     if (toastUntil_ >= 0) {
-        const float alpha = now <= toastUntil_ ? 1.0f : float(std::max(0.0, 1.0 - (now - toastUntil_) / 0.3));
-        const float w = px(32) + float(toast_.size()) * px(7.0f);
-        const float bottom = height_ - contentBottom() - px(16);
-        const D2D1_RECT_F pill = D2D1::RectF((width_ - w) / 2, bottom - px(36), (width_ + w) / 2, bottom);
-        fill(dc, pill, px(18), 0x2B2B2B, 0.95f * alpha);
-        text(dc, toast_, smallFormat_.get(), D2D1::RectF(pill.left + px(16), pill.top, pill.right - px(12), pill.bottom), kText, alpha);
+        const float in = pinned_ ? 1.0f : EaseOut(float((now - toastStart_) / kToastIn));
+        const float out = now <= toastUntil_ ? 1.0f : float(std::max(0.0, 1.0 - (now - toastUntil_) / kToastOut));
+        const float alpha = std::min(1.0f, in * 1.5f) * out;
+        const float h = px(38), room = std::max(px(80), contentWidth() - px(32));
+        const float w = std::min(room, lineWidth(toast_, bodyFormat_.get(), h) + px(40));
+        const float cx = contentWidth() / 2, bottom = height_ - contentBottom() - px(20) + (1 - in) * px(16);
+        const D2D1_RECT_F pill = D2D1::RectF(cx - w / 2, bottom - h, cx + w / 2, bottom);
+        surface(dc, pill, h / 2, alpha, 0.30f);
+        text(dc, toast_, bodyFormat_.get(), D2D1::RectF(pill.left + px(20), pill.top, pill.right - px(18), pill.bottom), kText,
+             0.96f * alpha);
     }
+
+    // Textos que llevan dos fotogramas sin usarse (otra imagen, otro zoom): fuera.
+    if (texts_.size() > 64)
+        std::erase_if(texts_, [&](const TextEntry& e) { return e.used + 1 < frame_; });
 }

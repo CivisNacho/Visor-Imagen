@@ -262,11 +262,22 @@ void Renderer::warmUp(D2D1_COLOR_F background) {
     render(empty);
 }
 
+void Renderer::waitFrame() {
+    if (frameReady_)
+        return;
+    const HANDLE handle = frameLatency_.get();
+    // Mismo tope que en render(): con la ventana oculta el compositor no libera huecos.
+    if (MsgWaitForMultipleObjectsEx(1, &handle, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE) != WAIT_OBJECT_0 + 1)
+        frameReady_ = true;
+}
+
 bool Renderer::render(const Scene& scene) {
     using Clock = std::chrono::steady_clock;
     const auto waitStart = Clock::now();
     // Tope de espera: si el compositor no consume frames (ventana oculta), no se congela la UI.
-    WaitForSingleObjectEx(frameLatency_.get(), 100, TRUE);
+    if (!frameReady_)
+        WaitForSingleObjectEx(frameLatency_.get(), 100, TRUE);
+    frameReady_ = false;
     const auto drawStart = Clock::now();
     lastWaitMs = std::chrono::duration<double, std::milli>(drawStart - waitStart).count();
     auto* dc = gpu_.dc();
@@ -400,9 +411,10 @@ void Renderer::draw(const Scene& scene) {
     const auto bounds = [](const GpuImage* image) {
         return D2D1::RectF(0.0f, 0.0f, float(image->width()), float(image->height()));
     };
-    const bool clipped = (scene.top > 0 || scene.bottom > 0) && (scene.image || scene.fadeFrom);
-    if (clipped)  // las barras superior e inferior quedan libres (Mica)
-        dc->PushAxisAlignedClip(D2D1::RectF(0, scene.top, float(width_), float(height_) - scene.bottom),
+    const bool clipped = (scene.top > 0 || scene.bottom > 0 || scene.right > 0) && (scene.image || scene.fadeFrom);
+    if (clipped)  // las barras superior e inferior y el panel de información quedan libres (Mica)
+        dc->PushAxisAlignedClip(D2D1::RectF(0, scene.top, scene.right > 0 ? scene.right : float(width_),
+                                            float(height_) - scene.bottom),
                                 D2D1_ANTIALIAS_MODE_ALIASED);
 
     const bool fading = scene.fadeFrom && scene.image && scene.fade < 1.0f;
@@ -458,7 +470,8 @@ void Renderer::draw(const Scene& scene) {
     if (!scene.message.empty()) {
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
         dc->DrawText(scene.message.data(), UINT32(scene.message.size()), textFormat_.get(),
-                     D2D1::RectF(0.0f, scene.top, float(width_), float(height_) - scene.bottom), textBrush_.get());
+                     D2D1::RectF(0.0f, scene.top, scene.right > 0 ? scene.right : float(width_), float(height_) - scene.bottom),
+                     textBrush_.get());
     }
 
     if (scene.overlay && scene.overlayModel)

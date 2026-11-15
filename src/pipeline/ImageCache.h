@@ -9,8 +9,8 @@
 #include <unordered_set>
 #include <vector>
 
-// Imágenes ya residentes en VRAM, por ruta, con expulsión LRU según un presupuesto de bytes.
-// Las rutas protegidas (actual y vecinas) nunca se expulsan.
+// Imágenes ya residentes en VRAM, por ruta. Las protegidas (la actual y sus vecinas) nunca se expulsan; las demás
+// se descartan con releaseUnprotected(), en reposo, o antes por LRU si se pasa del presupuesto.
 class ImageCache {
 public:
     explicit ImageCache(uint64_t budgetBytes) : budget_(budgetBytes) {}
@@ -20,13 +20,15 @@ public:
     // Una imagen completa sustituye a su vista previa.
     void put(const std::wstring& path, bool isPreview, std::shared_ptr<GpuImage> image);
     void setProtected(std::vector<std::wstring> paths);
+    // Descarta todo lo que no esté protegido; devuelve los bytes liberados.
+    uint64_t releaseUnprotected();
+    // Se queda solo con estas rutas; el resto se descarta ya.
+    void keepOnly(std::vector<std::wstring> paths);
     // El archivo cambió en disco: se descarta para volver a decodificarlo.
     void remove(const std::wstring& path);
     // Descarta las entradas con alguna imagen que cumpla `predicate` (p. ej. HDR al cambiar de pantalla).
     void removeIf(const std::function<bool(const GpuImage&)>& predicate);
     void clear();
-    // Descarta todo salvo `path`.
-    void keepOnly(const std::wstring& path);
 
     uint64_t budget() const { return budget_; }
     void setBudget(uint64_t bytes) {

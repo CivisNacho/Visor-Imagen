@@ -145,6 +145,23 @@ set_property(TARGET VisorDecode PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON
 target_link_libraries(VisorDecode PRIVATE ${TURBOJPEG} lcms2::lcms2 heif TIFF::TIFF WIL::WIL)
 add_dependencies(Visor VisorDecode)
 
+# Runtime de MSVC (msvcp140*.dll, vcruntime140*.dll, concrt140.dll) junto al ejecutable: ni la carpeta de salida
+# ni el paquete MSIX dependen de que el sistema tenga instalado el redistribuible de Visual C++.
+set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+include(InstallRequiredSystemLibraries)
+if(MSVC_CRT_DIR AND EXISTS "${MSVC_CRT_DIR}/vcruntime140_threads.dll")
+  list(APPEND CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS "${MSVC_CRT_DIR}/vcruntime140_threads.dll")
+endif()
+if(CMAKE_VS_PLATFORM_NAME STREQUAL "ARM64")
+  # En ARM64, vcruntime140_1.dll es un binario ARM64EC (cabecera PE x64 0x8664); __CxxFrameHandler4 ya va en vcruntime140.dll.
+  list(FILTER CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS EXCLUDE REGEX "vcruntime140_1\\.dll$")
+endif()
+if(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
+  add_custom_command(TARGET Visor POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS} $<TARGET_FILE_DIR:Visor>
+    COMMAND_EXPAND_LISTS)
+endif()
+
 # Fuzzers (libFuzzer + AddressSanitizer de MSVC). Preset x64-fuzz, configuración Release.
 # Pruebas de humo (ctest --preset x64): cada imagen se dibuja fuera de pantalla con --dump, sin ventana
 # visible, y el proceso debe terminar bien. Los PNG quedan en build/<arch>/test-dumps para revisarlos.

@@ -300,6 +300,11 @@ void DecodeScheduler::setJobs(std::vector<DecodeJob> jobs) {
     wake_.notify_all();
 }
 
+bool DecodeScheduler::idle() {
+    std::lock_guard lock(mutex_);
+    return queue_.empty() && running_.empty();
+}
+
 std::vector<DecodeOutput> DecodeScheduler::takeResults() {
     std::lock_guard lock(mutex_);
     return std::exchange(results_, {});
@@ -333,8 +338,18 @@ void DecodeScheduler::workerLoop(std::stop_token stop) {
         running_.erase(running);
         if (job.prefetch)
             wake_.notify_all();  // queda sitio para otra precarga
-        if (jobStop.stop_requested() || stop.stop_requested())
+        if (stop.stop_requested())
             continue;
+        if (jobStop.stop_requested()) {
+            // Cancelado: sin resultado, pero si era lo último en marcha se avisa igual (la UI libera memoria al
+            // quedarse sin trabajo).
+            if (queue_.empty() && running_.empty()) {
+                lock.unlock();
+                onResult_();
+                lock.lock();
+            }
+            continue;
+        }
         results_.push_back(std::move(out));
         lock.unlock();
         onResult_();

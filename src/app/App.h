@@ -58,6 +58,8 @@ private:
     void onDecoded();
     void onFolderChanged();
     void render();
+    // Pide un fotograma para cuando la cola de mensajes se vacíe (ver App.cpp).
+    void invalidate();
     // Recalcula lo que muestra la interfaz y avanza sus fundidos.
     void prepareOverlay(double now);
     void buildInfo();
@@ -68,18 +70,21 @@ private:
     Scene makeScene(double now) const;
     void syncAnimation();
     D2D1_COLOR_F background() const;
-    void viewChanged();
+    void viewChanged(bool now = false);
     // Vuelve a consultar la pantalla (HDR, blanco SDR, perfil ICC) y adapta la salida si cambió.
     void refreshDisplay();
     DisplayInfo queryDisplay() const;
     // Scheduler a la espera de un dispositivo nuevo (que createGraphics entrega).
     void startScheduler();
     // Barra de título y zona de la imagen bajo ella (al cambiar tamaño, DPI o pantalla completa).
-    void updateLayout();
+    void updateLayout(bool window = true);
     bool fading(double now) const;
     void updateTitle();
     void benchStep();
     void imageChosen();
+    bool animating() const;
+    void scheduleRelease();
+    void releaseMemory(bool now = false);
     bool previewSuffices(const GpuImage& preview) const;
     bool displaySettled() const;
     SIZE screenSize() const;
@@ -121,6 +126,10 @@ private:
     Overlay overlay_;
     OverlayModel overlayModel_;
     bool overlayAnimating_ = false;
+    bool dirty_ = false;       // fotograma pedido con invalidate()
+    bool modal_ = false;       // dentro del bucle modal de Windows (mover/redimensionar, menú del sistema)
+    int dialogs_ = 0;          // diálogos abiertos (abrir, papelera): también llevan su propio bucle
+    std::wstring windowTitle_;  // último título puesto a la ventana
     std::wstring infoPath_;  // imagen para la que se calculó el panel de información
     InfoModel info_;
     std::unordered_map<std::wstring, FileStamp> stamps_;
@@ -137,11 +146,15 @@ private:
     std::wstring dumpPath_;
     float dumpZoom_ = 0;
     bool dumpProgressive_ = false;
+    int uiFrames_ = 0;  // --ui-frames N
+    bool dumpFullscreen_ = false;      // --show-fullscreen
+    std::optional<POINT> dumpHover_;   // --hover X Y
+    std::wstring dumpToast_;           // --toast texto
     int progressiveFrames_ = 0;
     std::chrono::steady_clock::time_point progressiveStart_;
     int benchPhase_ = 0;
-    bool trimPending_ = false;
-    bool cacheIdle_ = false;  // caché vaciada tras kIdleCacheMs en la misma imagen: sin precarga
+    bool cacheIdle_ = false;
+    bool releasePending_ = false;  // memoria por liberar en cuanto el visor no tenga nada que hacer  // caché vaciada tras kIdleCacheMs en la misma imagen: sin precarga
     std::vector<std::wstring> prefetch_;  // vecinas pedidas en la última planificación (--bench espera a que lleguen)
     int burstLeft_ = 0;
     UINT burstMs_ = 33;

@@ -50,7 +50,8 @@ using GpuFuture = std::shared_future<const GpuDevice*>;
 // Mientras el dispositivo no existe (arranque) se decodifica en RAM y se copia a la staging al final.
 class DecodeScheduler {
 public:
-    // `onResult` se llama desde un hilo de trabajo cuando hay resultados nuevos.
+    // `onResult` se llama desde un hilo de trabajo cuando hay resultados nuevos o cuando el último trabajo en
+    // marcha se cancela (sin resultados: el planificador se ha quedado sin trabajo).
     DecodeScheduler(GpuFuture gpu, std::function<void()> onResult);
     ~DecodeScheduler();
 
@@ -58,6 +59,8 @@ public:
     // (en cola o en marcha); los que ya están en marcha o terminados no se repiten.
     void setJobs(std::vector<DecodeJob> jobs);
     std::vector<DecodeOutput> takeResults();
+    // Nada en cola ni decodificándose.
+    bool idle();
     // Pantalla HDR: las imágenes HDR se decodifican en float 16 sin tone-mapping (desde el próximo trabajo).
     void setHdrOutput(bool on) { hdrOutput_ = on; }
 

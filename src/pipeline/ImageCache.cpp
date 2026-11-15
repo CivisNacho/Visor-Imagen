@@ -39,6 +39,22 @@ void ImageCache::setProtected(std::vector<std::wstring> paths) {
     evict();
 }
 
+uint64_t ImageCache::releaseUnprotected() {
+    const uint64_t before = used_;
+    std::erase_if(entries_, [&](const auto& entry) {
+        if (protected_.contains(entry.first))
+            return false;
+        used_ -= entry.second.bytes();
+        return true;
+    });
+    return before - used_;
+}
+
+void ImageCache::keepOnly(std::vector<std::wstring> paths) {
+    setProtected(std::move(paths));
+    releaseUnprotected();
+}
+
 void ImageCache::remove(const std::wstring& path) {
     const auto it = entries_.find(path);
     if (it == entries_.end())
@@ -53,15 +69,6 @@ void ImageCache::removeIf(const std::function<bool(const GpuImage&)>& predicate)
         if (!(e.full && predicate(*e.full)) && !(e.preview && predicate(*e.preview)))
             return false;
         used_ -= e.bytes();
-        return true;
-    });
-}
-
-void ImageCache::keepOnly(const std::wstring& path) {
-    std::erase_if(entries_, [&](const auto& entry) {
-        if (entry.first == path)
-            return false;
-        used_ -= entry.second.bytes();
         return true;
     });
 }

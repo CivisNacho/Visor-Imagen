@@ -22,6 +22,7 @@ struct Scene {
     std::wstring_view message;
     float top = 0;          // la imagen se dibuja por debajo de esta y (barra de título)
     float bottom = 0;       // … y por encima de height - bottom (barra inferior)
+    float right = 0;        // … y a la izquierda de esta x (panel de información); 0 = todo el ancho
     // Fundido: la imagen anterior debajo, opaca, y la nueva encima con opacidad `fade` (< 1).
     const GpuImage* fadeFrom = nullptr;
     size_t fadeFrame = 0;
@@ -53,6 +54,10 @@ public:
     bool colorManaged() const { return lutView_ != nullptr; }
     // Devuelve false si hay que recrear el dispositivo.
     bool render(const Scene& scene);
+    // Espera al hueco del compositor para el próximo fotograma sin dejar de atender a la cola de mensajes del
+    // hilo: vuelve en cuanto hay hueco (frameReady() pasa a true y render() ya no espera) o llega un mensaje.
+    void waitFrame();
+    bool frameReady() const { return frameReady_; }
     // Compila por adelantado los shaders de D2D del primer frame y presenta el fondo.
     // Se llama mientras el primer archivo se decodifica, con el hilo de UI ocioso.
     void warmUp(D2D1_COLOR_F background);
@@ -94,6 +99,7 @@ private:
     wil::com_ptr<ID2D1SolidColorBrush> textBrush_;
     wil::com_ptr<IDWriteTextFormat> textFormat_;
     bool tilesPending_ = false;
+    bool frameReady_ = false;  // el hueco del compositor ya se esperó (waitFrame)
 
     DisplayInfo display_;
     bool hdrOutput_ = false;

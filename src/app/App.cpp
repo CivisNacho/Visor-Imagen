@@ -73,8 +73,8 @@ void WriteOutput(const std::string& text) {
 // Memoria de vídeo para la caché: 3/4 de lo que el sistema concede ahora al proceso (el presupuesto baja cuando
 // otras aplicaciones la piden) menos lo que el visor usa fuera de la caché. Se consulta en cada navegación, así
 // que la caché cede memoria en cuanto otro proceso la necesita. En GPUs integradas la "VRAM" es RAM del sistema:
-// como mucho 512 MB.
-uint64_t CacheBudget(const GpuDevice& gpu, uint64_t cacheUsed) {
+// como mucho 512 MB. `overBudget`: el proceso ya usa más de lo que el sistema le concede.
+uint64_t CacheBudget(const GpuDevice& gpu, uint64_t cacheUsed, bool* overBudget = nullptr) {
     constexpr uint64_t kMin = 128ull << 20;
     D3D11_FEATURE_DATA_D3D11_OPTIONS2 options{};
     const bool unified = SUCCEEDED(gpu.d3d()->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &options,
@@ -88,6 +88,8 @@ uint64_t CacheBudget(const GpuDevice& gpu, uint64_t cacheUsed) {
     const auto adapter3 = adapter.try_query<IDXGIAdapter3>();
     if (!adapter3 || FAILED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory)))
         return kMin;
+    if (overBudget)
+        *overBudget = memory.CurrentUsage > memory.Budget;
     const uint64_t other = memory.CurrentUsage > cacheUsed ? memory.CurrentUsage - cacheUsed : 0;
     const uint64_t available = memory.Budget > other ? memory.Budget - other : 0;
     return std::clamp(available / 4 * 3, kMin, kMax);
@@ -107,7 +109,6 @@ float ZoomToSlider(float zoom, float lo, float hi) {
 }
 
 constexpr UINT_PTR kChromeTimer = 3;              // ocultar la interfaz / retirar avisos
-constexpr UINT_PTR kTrimTimer = 5;                // devolver al sistema la memoria de vídeo liberada, en reposo
 constexpr UINT_PTR kIdleCacheTimer = 6;           // tiempo en la misma imagen tras el que se vacía la caché
 constexpr UINT kIdleCacheMs = 15'000;
 constexpr UINT_PTR kSettleTimer = 7;              // --bench --settle
@@ -140,6 +141,17 @@ std::wstring FormatDateTime(const SYSTEMTIME& time) {
     return std::wstring(date) + L" " + clock;
 }
 
+// Color de énfasis de Windows en su variante clara, la que usan los controles sobre fondo oscuro (segunda entrada
+// de la paleta, en RGBA). Sin paleta, el azul claro por defecto.
+UINT32 AccentColor() {
+    BYTE palette[32]{};
+    DWORD size = sizeof(palette);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent", L"AccentPalette",
+                     RRF_RT_REG_BINARY, nullptr, palette, &size) == ERROR_SUCCESS && size >= 8)
+        return (UINT32(palette[4]) << 16) | (UINT32(palette[5]) << 8) | palette[6];
+    return 0x60CDFF;
+}
+
 // Reloj de la interfaz, en segundos.
 double Now() {
     static const auto start = Clock::now();
@@ -170,6 +182,8 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
             dumpPath_ = args[++i];
         } else if (args[i] == L"--zoom" && i + 1 < args.size()) {
             dumpZoom_ = std::wcstof(args[++i].c_str(), nullptr);  // --dump con un zoom centrado concreto
+        } else if (args[i] == L"--ui-frames" && i + 1 < args.size()) {
+            uiFrames_ = int(std::wcstol(args[++i].c_str(), nullptr, 10));  // --dump: antes, N fotogramas para medir el dibujo
         } else if (args[i] == L"--progressive") {
             dumpProgressive_ = true;  // --dump tras subir los tiles por el bucle normal (8 por fotograma)
         } else if (args[i] == L"--show-ui") {
@@ -178,6 +192,16 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
             showUi_ = showInfo_ = true;
         } else if (args[i] == L"--show-help") {
             showUi_ = showHelp_ = true;
+        } else if (args[i] == L"--show-fullscreen") {
+            showUi_ = dumpFullscreen_ = true;  // --dump con la interfaz de pantalla completa (sin cambiar la ventana)
+        } else if (args[i] == L"--hover" && i + 2 < args.size()) {
+            // --dump con el puntero en (x, y) píxeles: resaltados, etiquetas y botones laterales.
+            showUi_ = true;
+            dumpHover_ = POINT{std::wcstol(args[i + 1].c_str(), nullptr, 10), std::wcstol(args[i + 2].c_str(), nullptr, 10)};
+            i += 2;
+        } else if (args[i] == L"--toast" && i + 1 < args.size()) {
+            showUi_ = true;
+            dumpToast_ = args[++i];  // --dump con un aviso emergente
         } else if (args[i] == L"--hdr") {
             // Pruebas sin pantalla HDR: salida scRGB con blanco SDR de 200 nits y pico de 600.
             forcedDisplay_ = DisplayInfo{};
@@ -219,12 +243,15 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
     overlay_.setDpi(GetDpiForWindow(window_.hwnd()));
+    overlay_.setAccent(AccentColor());
     overlay_.setPinned(showUi_);
     if (showInfo_)
         overlay_.toggleInfo();
     if (showHelp_)
         overlay_.toggleHelp();
     updateLayout();
+    if (!dumpToast_.empty())
+        overlay_.showToast(dumpToast_, Now());
     if (dumpPath_.empty() && !bench_ && (showCommand == SW_SHOWNORMAL || showCommand == SW_SHOWDEFAULT)) {
         float imageW = 0, imageH = 0;
         if (!file.empty())
@@ -249,25 +276,40 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
         renderer_->warmUp(background());
     render();
     mark("first_frame");
+    if (!dumpPath_.empty() && currentPath_.empty()) {  // --dump sin archivo: el estado vacío
+        prepareOverlay(Now());
+        return renderer_->renderToFile(makeScene(Now()), dumpPath_) ? 0 : 1;
+    }
 
     MSG msg;
     auto lastTick = Clock::now();
     for (;;) {
-        // Mientras el zoom/paneo se anima o faltan tiles por subir se procesan mensajes sin bloquear y se
-        // dibuja cada fotograma (Present espera a la tasa de refresco); en reposo se duerme en GetMessage.
-        const bool animating =
-            view_.animating() || (renderer_ && renderer_->tilesPending()) || overlayAnimating_ || fadeFrom_ || windowAnim_.active;
-        if (animating ? !PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE) : !GetMessageW(&msg, nullptr, 0, 0)) {
-            if (!animating)
+        // Con algo que dibujar (una animación en curso o un fotograma pedido con invalidate) se procesan los
+        // mensajes sin bloquear y, con la cola vacía, se dibuja; en reposo se duerme en GetMessage.
+        const bool animating = this->animating();
+        const bool busy = animating || dirty_;
+        // Justo antes de dormir, si no queda nada que hacer, se libera la memoria pendiente (releaseMemory).
+        if (!busy && releasePending_ && !PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE))
+            releaseMemory();
+        if (busy ? !PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE) : !GetMessageW(&msg, nullptr, 0, 0)) {
+            if (!busy)
                 break;
+            // La espera al hueco del compositor (hasta un intervalo de refresco) atiende a la cola: la entrada
+            // que llega mientras tanto se procesa antes de dibujar, así que cada fotograma sale con la posición
+            // más reciente del ratón en vez de con la de antes de esperar.
+            if (renderer_ && !renderer_->frameReady()) {
+                renderer_->waitFrame();
+                continue;
+            }
             const auto now = Clock::now();
             const float dt = std::chrono::duration<float>(now - lastTick).count();
             lastTick = now;
+            const bool wasMoving = view_.animating();
             const bool more = view_.animate(dt);
             if (!stepWindowAnimation(Now()))
                 render();
-            if (!more)
-                updateTitle();
+            if (wasMoving && !more)
+                updateTitle();  // el zoom llegó a su destino
             continue;
         }
         if (msg.message == WM_QUIT)
@@ -353,17 +395,21 @@ void App::refreshDisplay() {
         }
         showCurrent();
     }
-    render();
+    invalidate();
 }
 
-void App::updateLayout() {
+// Con `window` = false solo se reajusta la zona de la imagen a lo que ocupa la interfaz (el panel de información
+// mientras desliza), sin volver a consultar la barra de título.
+void App::updateLayout(bool window) {
     RECT rc{};
     GetClientRect(window_.hwnd(), &rc);
     if (rc.right <= 0 || rc.bottom <= 0)
         return;
-    const Window::Caption caption = window_.caption();
-    overlay_.setTitleBar(caption.height, caption.buttonsLeft, caption.inset);
-    overlay_.setViewport(float(rc.right), float(rc.bottom));
+    if (window) {
+        const Window::Caption caption = dumpFullscreen_ ? Window::Caption{} : window_.caption();
+        overlay_.setTitleBar(caption.height, caption.buttonsLeft, caption.inset);
+        overlay_.setViewport(float(rc.right), float(rc.bottom));
+    }
     // La imagen ocupa lo que queda bajo la barra de título (todo, en pantalla completa).
     const float top = overlay_.contentTop(), bottom = overlay_.contentBottom();
     const float width = overlay_.contentWidth();
@@ -426,6 +472,9 @@ void App::prewarmIsolation() {
 }
 
 void App::openDialog() {
+    ReleaseCapture();  // el botón «Abrir» deja de estar pulsado
+    ++dialogs_;
+    const auto leave = wil::scope_exit([this] { --dialogs_; });
     auto dialog = wil::CoCreateInstance<IFileOpenDialog>(CLSID_FileOpenDialog);
     const COMDLG_FILTERSPEC filters[] = {
         {i18n::Text(i18n::S::FilterImages), L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.apng;*.gif;*.webp;*.avif;*.jxl;*.heic;*.heif;*.hif;*.psd;*.psb;*.tif;*.tiff;*.bmp;*.dib;*.ico;*.jxr;*.wdp;*.dds"},
@@ -459,11 +508,43 @@ void App::navigateTo(size_t index) {
     showCurrent();
 }
 
+bool App::animating() const {
+    return view_.animating() || (renderer_ && renderer_->tilesPending()) || overlayAnimating_ || fadeFrom_ ||
+           windowAnim_.active;
+}
+
+// Liberar memoria no es prioritario frente a dibujar: queda pendiente hasta que el visor no tenga nada que hacer
+// (el bucle de mensajes llama a releaseMemory antes de dormir).
+void App::scheduleRelease() {
+    releasePending_ = true;
+}
+
+// Sin nada más que hacer (cola de mensajes vacía, sin animaciones ni decodificaciones): fuera las imágenes que ya
+// no son vecinas y se devuelve al sistema la memoria que el driver retiene de las texturas liberadas (staging de
+// cada decodificación, imágenes descartadas): tras pasar imágenes grandes, cientos de MB de RAM en una GPU
+// integrada. Trim tarda ~0,1 ms por MB.
+// Con `now`, aunque el visor esté ocupado: el sistema pide la memoria para otras aplicaciones.
+void App::releaseMemory(bool now) {
+    if (!now && (animating() || (scheduler_ && !scheduler_->idle())))
+        return;  // sigue pendiente: al acabar la última decodificación llega su mensaje y se vuelve a mirar
+    releasePending_ = false;
+    const uint64_t released = cache_->releaseUnprotected();
+    if (!gpu_)
+        return;
+    const auto start = Clock::now();
+    auto guard = gpu_->lock();
+    if (const auto device = wil::try_com_query<IDXGIDevice3>(gpu_->dxgi()))
+        device->Trim();
+    if (bench_)
+        benchDetail_ += std::format("release={}MB trim={:.1f}ms ", released >> 20, MsSince(start));
+}
+
 // El usuario cambia de imagen (o abre otra): vuelve la caché y empieza otra vez la cuenta de kIdleCacheMs.
 // Solo una acción del usuario en esta ventana la reactiva: ni los cambios en la carpeta ni abrir imágenes en
 // otras ventanas (otros procesos).
 void App::imageChosen() {
     cacheIdle_ = false;
+    scheduleRelease();
     SetTimer(window_.hwnd(), kIdleCacheTimer, kIdleCacheMs, nullptr);
 }
 
@@ -511,7 +592,7 @@ void App::showCurrent() {
         syncAnimation();
     scheduleJobs();
     updateTitle();
-    render();
+    invalidate();
     benchStep();
 }
 
@@ -569,7 +650,7 @@ void App::toggleInfo() {
     MONITORINFO mi{sizeof(mi)};
     if (!overlay_.infoVisible() || bench_ || !dumpPath_.empty() || window_.isFullscreen() || IsZoomed(hwnd) || IsIconic(hwnd) ||
         !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
-        render();
+        invalidate();
         return;
     }
     finishWindowAnimation();
@@ -585,7 +666,7 @@ void App::toggleInfo() {
         const int x = std::max(int(mi.rcWork.left), std::min(int(cur.left) - grow / 2, int(mi.rcWork.right) - w - grow));
         windowAnim_ = {cur, {x, cur.top, x + w + grow, cur.bottom}, Now(), true};
     }
-    render();
+    invalidate();
 }
 
 // Un paso de la animación: mueve la ventana y redimensiona los buffers a cada paso (como al arrastrar el
@@ -628,7 +709,7 @@ void App::applyClientSize() {
         onDeviceLost();
     }
     updateLayout();
-    viewChanged();
+    viewChanged(true);
 }
 
 // Tamaño y posición iniciales, fijados antes de mostrar la ventana (sin saltos): centrada en el área de
@@ -717,8 +798,9 @@ SIZE App::screenSize() const {
 }
 
 void App::scheduleJobs() {
+    bool overBudget = false;
     if (gpu_)
-        cache_->setBudget(CacheBudget(*gpu_, cache_->used()));
+        cache_->setBudget(CacheBudget(*gpu_, cache_->used(), &overBudget));
     std::vector<DecodeJob> jobs;
     std::vector<std::wstring> keep{currentPath_};
     // Lo normal es la versión reducida a tamaño de pantalla (Preview): mucha menos memoria y, con la vista
@@ -771,15 +853,19 @@ void App::scheduleJobs() {
         }
     }
     cache_->setProtected(std::move(keep));
+    // Otras aplicaciones necesitan la memoria (el sistema ha bajado el presupuesto por debajo de lo que se usa):
+    // se libera ya, aunque se esté navegando.
+    if (overBudget)
+        releaseMemory(true);
     scheduler_->setJobs(std::move(jobs));
 }
 
 void App::onDecoded() {
-    // Cada subida libera su staging y puede expulsar imágenes: poco después se devuelve esa memoria (kTrimTimer).
-    // Sin reprogramarlo si ya está pendiente: con resultados seguidos nunca llegaría a vencer.
-    if (!trimPending_)
-        trimPending_ = SetTimer(window_.hwnd(), kTrimTimer, 200, nullptr) != 0;
-    for (auto& out : scheduler_->takeResults()) {
+    scheduleRelease();
+    auto results = scheduler_->takeResults();
+    if (results.empty())
+        return;  // solo avisa de que el planificador se ha quedado sin trabajo
+    for (auto& out : results) {
         if (out.info.hdr && out.hdrMode != display_.hdr)
             continue;  // decodificada para la otra pantalla: se vuelve a pedir
         if (out.kind == DecodeKind::Preview && (out.skipped || !out.error.empty())) {
@@ -841,7 +927,7 @@ void App::onFolderChanged() {
         displayed_.reset();
         message_ = i18n::Text(i18n::S::Hint);
         updateTitle();
-        render();
+        invalidate();
         return;
     }
     currentPath_ = folder_.current();
@@ -849,7 +935,19 @@ void App::onFolderChanged() {
     prewarmIsolation();
 }
 
+// Pide un fotograma. No se dibuja aquí: el bucle de mensajes lo hace una sola vez cuando la cola se vacía, de modo
+// que varios cambios seguidos (ratón, teclas, resultados de decodificación) cuestan un fotograma y no uno cada uno,
+// y ninguno retiene la cola esperando al compositor. Dentro de un bucle modal (arrastrar el borde, un menú, un
+// diálogo) el bucle propio no corre, y en las pruebas se mide el dibujo: ahí se dibuja ya.
+void App::invalidate() {
+    if (bench_ || modal_ || dialogs_ > 0)
+        render();
+    else
+        dirty_ = true;
+}
+
 void App::render() {
+    dirty_ = false;
     // El fundido caducado se suelta aquí, y este fotograma ya sale limpio: el bucle de mensajes sigue
     // dibujando mientras haya fadeFrom_, así que el último fotograma nunca queda a medio fundir.
     const double now = Now();
@@ -860,7 +958,7 @@ void App::render() {
         return;
     updateLayout();
     prepareOverlay(now);
-    updateLayout();  // el panel de información desliza: la imagen cede su espacio fotograma a fotograma
+    updateLayout(false);  // el panel de información desliza: la imagen cede su espacio fotograma a fotograma
     bool ok = false;
     try {
         ok = renderer_->render(makeScene(now));
@@ -888,7 +986,9 @@ void App::render() {
 void App::prepareOverlay(double now) {
     OverlayModel& m = overlayModel_;
     m.hasImage = !currentPath_.empty();
-    m.fullscreen = window_.isFullscreen();
+    m.fullscreen = window_.isFullscreen() || dumpFullscreen_;
+    if (dumpHover_)
+        overlay_.onMouseMove({float(dumpHover_->x), float(dumpHover_->y)}, now);
     m.title = FileName(currentPath_);
     // Formato y tamaño están en el panel de información; abajo solo queda el error, si lo hay.
     const auto error = errors_.find(currentPath_);
@@ -904,10 +1004,11 @@ void App::prepareOverlay(double now) {
     m.canNavigate[1] = folder_.index() + 1 < folder_.size();
 
     if (overlay_.infoVisible()) {
-        if (infoPath_ != currentPath_ || (displayed_ && displayedPath_ == currentPath_ && info_.file.size() < 3))
+        // Otra imagen, o la actual acaba de llegar (formato, dimensiones y datos de cámara se leen con ella).
+        if (infoPath_ != currentPath_ || (displayed_ && displayedPath_ == currentPath_ && !info_.exifRead))
             buildInfo();
-        m.info = info_;
     }
+    m.info = overlay_.infoVisible() ? &info_ : nullptr;
     overlayAnimating_ = overlay_.update(m, now);
 }
 
@@ -984,8 +1085,10 @@ void App::performAction(const Overlay::Hit& hit) {
     case UiAction::RotateRight: view_.rotate(1); viewChanged(); break;
     case UiAction::FitToggle: view_.toggleFitActual(); viewChanged(); break;
     case UiAction::Info: toggleInfo(); break;
-    case UiAction::Fullscreen: window_.toggleFullscreen(); render(); break;
+    case UiAction::Fullscreen: window_.toggleFullscreen(); invalidate(); break;
+    case UiAction::Open: openDialog(); break;
     case UiAction::ZoomSlider:
+    case UiAction::Count:
     case UiAction::None: break;
     }
 }
@@ -1006,6 +1109,8 @@ void App::deleteCurrent() {
     if (currentPath_.empty())
         return;
     const std::wstring path = currentPath_;
+    ++dialogs_;
+    const auto leave = wil::scope_exit([this] { --dialogs_; });
     auto operation = wil::CoCreateInstanceNoThrow<IFileOperation>(CLSID_FileOperation);
     wil::com_ptr<IShellItem> item;
     BOOL aborted = FALSE;
@@ -1017,7 +1122,7 @@ void App::deleteCurrent() {
                     GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
     if (!ok) {
         overlay_.showToast(i18n::Text(i18n::S::TrashFailed), Now());
-        render();
+        invalidate();
         return;
     }
     overlay_.showToast(i18n::Format(i18n::S::Trashed, FileName(path)), Now());
@@ -1039,6 +1144,8 @@ Scene App::makeScene(double now) const {
     scene.zoom = view_.zoom();
     scene.top = contentTop_;
     scene.bottom = contentBottom_;
+    if (renderer_ && layoutWidth_ > 0 && layoutWidth_ < float(renderer_->width()))
+        scene.right = layoutWidth_;  // el panel de información ocupa el resto
     if (displayed_ && displayed_->hdrPixels())
         scene.contentPeakNits = displayed_->info().peakNits;
     if (fadeFrom_ && fading(now)) {
@@ -1051,7 +1158,8 @@ Scene App::makeScene(double now) const {
         if (fadeFrom_->hdrPixels())
             scene.contentPeakNits = std::max(scene.contentPeakNits, fadeFrom_->info().peakNits);
     }
-    scene.message = message_;
+    if (!currentPath_.empty())
+        scene.message = message_;
     scene.background = background();
     return scene;
 }
@@ -1066,14 +1174,17 @@ void App::syncAnimation() {
 
 D2D1_COLOR_F App::background() const {
     // Transparente sobre Mica; sólido en pantalla completa o en Windows 10.
-    return window_.hasBackdrop() && !window_.isFullscreen() ? D2D1::ColorF(0, 0.0f) : D2D1::ColorF(0x202020);
+    return window_.hasBackdrop() && !window_.isFullscreen() && !dumpFullscreen_ ? D2D1::ColorF(0, 0.0f) : D2D1::ColorF(0x202020);
 }
 
-void App::viewChanged() {
+void App::viewChanged(bool now) {
     // Al ampliar por encima de la versión reducida hace falta la completa.
     if (displayedIsPreview_ && displayedPath_ == currentPath_ && !previewSuffices(*displayed_))
         scheduleJobs();
-    render();
+    if (now)
+        render();  // cambio de tamaño de la ventana: el contenido debe seguir al marco sin retraso
+    else
+        invalidate();
     updateTitle();
 }
 
@@ -1114,9 +1225,12 @@ std::wstring App::describe(bool details, bool view) const {
 }
 
 void App::updateTitle() {
-    const std::wstring title =
+    std::wstring title =
         currentPath_.empty() ? L"Visor" : std::format(L"{} — {} — Visor", FileName(currentPath_), describe());
-    SetWindowTextW(window_.hwnd(), title.c_str());
+    if (title == windowTitle_)
+        return;  // sin cambios (lo habitual al panear o mover el ratón): la ventana no recibe otro WM_SETTEXT
+    windowTitle_ = std::move(title);
+    SetWindowTextW(window_.hwnd(), windowTitle_.c_str());
 }
 
 // --bench: tiempo hasta la vista previa y hasta la imagen completa, y después
@@ -1220,8 +1334,21 @@ void App::benchStep() {
             // El bucle principal sigue dibujando mientras queden tiles; render() avisa al acabar.
             benchPhase_ = 5;
             progressiveStart_ = Clock::now();
-            render();
+            invalidate();
             return;
+        }
+        if (uiFrames_ > 0) {
+            // Coste de dibujar un fotograma con la interfaz (BeginDraw…EndDraw), por el camino normal.
+            double total = 0, worst = 0;
+            for (int i = 0; i < uiFrames_; ++i) {
+                const double now = Now();
+                prepareOverlay(now);
+                updateLayout();
+                renderer_->render(makeScene(now));
+                total += renderer_->lastDrawMs;
+                worst = std::max(worst, renderer_->lastDrawMs);
+            }
+            benchDetail_ += std::format("ui_frames={} draw_avg={:.3f} draw_max={:.3f}; ", uiFrames_, total / uiFrames_, worst);
         }
         prepareOverlay(Now());
         Scene scene = makeScene(Now());
@@ -1273,7 +1400,7 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         overlay_.setActive(LOWORD(wp) != WA_INACTIVE);
         if (LOWORD(wp) != WA_INACTIVE)
             refreshDisplay();  // el blanco SDR o el perfil pueden haber cambiado en Configuración
-        render();
+        invalidate();
         break;
 
     case WM_DISPLAYCHANGE:
@@ -1293,6 +1420,22 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_ENTERSIZEMOVE:
         finishWindowAnimation();  // el usuario toma el control de la ventana
+        modal_ = true;
+        break;
+
+    case WM_ENTERMENULOOP:
+        modal_ = true;
+        break;
+
+    case WM_EXITSIZEMOVE:
+    case WM_EXITMENULOOP:
+        modal_ = false;
+        break;
+
+    case WM_SETTINGCHANGE:
+    case WM_DWMCOLORIZATIONCOLORCHANGED:
+        overlay_.setAccent(AccentColor());  // el usuario cambió el color de énfasis de Windows
+        invalidate();
         break;
 
     case WM_PAINT:
@@ -1325,6 +1468,10 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         ScreenToClient(hwnd, &p);
         const float notches = float(GET_WHEEL_DELTA_WPARAM(wp)) / WHEEL_DELTA;
+        if (overlay_.onWheel({float(p.x), float(p.y)}, notches)) {
+            invalidate();
+            return 0;
+        }
         view_.zoomAt(std::pow(1.25f, notches), {float(p.x), float(p.y) - contentTop_});
         viewChanged();
         return 0;
@@ -1336,10 +1483,14 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (hit.action == UiAction::ZoomSlider) {
             SetCapture(hwnd);
             sliderDragging_ = true;
+            overlay_.onPress(hit.action);
             dragZoomSlider(float(GET_X_LPARAM(lp)));
             return 0;
         }
         if (hit.action != UiAction::None) {
+            // La acción se ejecuta al bajar el botón (respuesta inmediata); se ve pulsado hasta soltarlo.
+            SetCapture(hwnd);
+            overlay_.onPress(hit.action);
             performAction(hit);
             return 0;
         }
@@ -1361,9 +1512,9 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (dragging_) {
             view_.pan(float(p.x - lastMouse_.x), float(p.y - lastMouse_.y));
             lastMouse_ = p;
-            render();
+            invalidate();
         } else if (changed) {
-            render();
+            invalidate();
         }
         return 0;
     }
@@ -1371,7 +1522,7 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSELEAVE:
         trackingMouse_ = false;
         if (overlay_.onMouseLeave())
-            render();
+            invalidate();
         return 0;
 
     case WM_SETCURSOR:
@@ -1388,6 +1539,8 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_CAPTURECHANGED:
         dragging_ = sliderDragging_ = false;
+        overlay_.onRelease();
+        invalidate();
         return 0;
 
     case WM_LBUTTONDBLCLK: {
@@ -1396,10 +1549,14 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (hit.action == UiAction::ZoomSlider) {
             SetCapture(hwnd);
             sliderDragging_ = true;
+            overlay_.onPress(hit.action);
             dragZoomSlider(float(GET_X_LPARAM(lp)));
             return 0;
         }
         if (hit.action != UiAction::None) {
+            // La acción se ejecuta al bajar el botón (respuesta inmediata); se ve pulsado hasta soltarlo.
+            SetCapture(hwnd);
+            overlay_.onPress(hit.action);
             performAction(hit);
             return 0;
         }
@@ -1465,15 +1622,15 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 'F':
         case VK_F11:
             window_.toggleFullscreen();
-            render();
+            invalidate();
             break;
         case VK_ESCAPE:
             if (overlay_.helpVisible()) {
                 overlay_.toggleHelp();
-                render();
+                invalidate();
             } else if (window_.isFullscreen()) {
                 window_.toggleFullscreen();
-                render();
+                invalidate();
             }
             break;
         case 'I':
@@ -1482,7 +1639,7 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 'H':
         case VK_F1:
             overlay_.toggleHelp();
-            render();
+            invalidate();
             break;
         case VK_DELETE:
             deleteCurrent();
@@ -1507,7 +1664,7 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kAnimationTimer && displayed_ && displayed_->frameCount() > 1) {
             frame_ = (frame_ + 1) % displayed_->frameCount();
-            render();
+            invalidate();
             syncAnimation();
         } else if (wp == kBenchTimer) {
             KillTimer(hwnd, kBenchTimer);
@@ -1538,30 +1695,15 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // que el usuario cambie de imagen. Un visor que se queda abierto no retiene memoria de vídeo.
             KillTimer(hwnd, kIdleCacheTimer);
             cacheIdle_ = true;
-            cache_->keepOnly(currentPath_);
+            cache_->keepOnly({currentPath_});
             fadeFrom_.reset();
             scheduleJobs();
-            if (!trimPending_)
-                trimPending_ = SetTimer(hwnd, kTrimTimer, 200, nullptr) != 0;
+            scheduleRelease();
             if (bench_)
                 benchDetail_ += std::format("idle_cache: cache_mb={}; ", cache_->used() >> 20);
-        } else if (wp == kTrimTimer) {
-            // El driver se queda con la memoria de las texturas liberadas (staging de cada decodificación, imágenes
-            // expulsadas) para reutilizarla: tras pasar imágenes grandes, cientos de MB de RAM en una GPU integrada.
-            // Trim la devuelve: ~0,1 ms por MB, así que se hace a menudo, en tandas pequeñas.
-            KillTimer(hwnd, kTrimTimer);
-            trimPending_ = false;
-            if (gpu_) {
-                const auto start = Clock::now();
-                auto guard = gpu_->lock();
-                if (const auto device = wil::try_com_query<IDXGIDevice3>(gpu_->dxgi()))
-                    device->Trim();
-                if (bench_)
-                    benchDetail_ += std::format("trim={:.1f} ", MsSince(start));
-            }
         } else if (wp == kChromeTimer) {
             KillTimer(hwnd, kChromeTimer);
-            render();  // la interfaz empieza a ocultarse o el aviso a desvanecerse
+            invalidate();  // la interfaz empieza a ocultarse o el aviso a desvanecerse
         }
         return 0;
 

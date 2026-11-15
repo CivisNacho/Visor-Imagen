@@ -1,12 +1,21 @@
-"""Regenera AppxManifest.xml.in con los formatos de src/app/Registration.cpp (kFormats)."""
+"""Regenera AppxManifest.xml.in con los formatos de src/app/Registration.cpp (kFormats) y los idiomas de la interfaz
+(src/i18n/Strings.def). Los nombres de los tipos de archivo son los de español, el idioma predeterminado."""
 import re
 from pathlib import Path
 
 here = Path(__file__).parent
 src = (here.parent / "src/app/Registration.cpp").read_text(encoding="utf-8")
+strings = (here.parent / "src/i18n/Strings.def").read_text(encoding="utf-8")
+spanish = dict(re.findall(r'^VISOR_TEXT\((\w+), L"([^"]*)"', strings, re.M))
 groups = {}
-for ext, name in re.findall(r'\{L"(\w+)", L"([^"]+)"\}', src):
-    groups.setdefault(name, []).append(ext)
+for ext, key in re.findall(r'\{L"(\w+)", i18n::S::(\w+)\}', src):
+    groups.setdefault(spanish[key], []).append(ext)
+if not groups:
+    raise SystemExit("No hay formatos en Registration.cpp: el manifiesto quedaría sin asociaciones de archivo")
+
+# Idiomas de la interfaz, en el orden de Strings.def; el primero es el predeterminado del paquete.
+LANGUAGES = ["es-ES", "en-US", "fr-FR", "de-DE", "it-IT", "pt-BR", "zh-Hant", "zh-Hans", "ja-JP", "hi-IN"]
+resources = "".join(f'\n    <Resource Language="{lang}"/>' for lang in LANGUAGES)
 
 assoc = ""
 for name, exts in groups.items():
@@ -29,15 +38,14 @@ manifest = f"""<?xml version="1.0" encoding="utf-8"?>
          IgnorableNamespaces="uap rescap">
   <Identity Name="@IDENTITY@" Publisher="@PUBLISHER@" Version="@VERSION@" ProcessorArchitecture="@ARCH@"/>
   <Properties>
-    <DisplayName>Visor</DisplayName>
+    <DisplayName>Visor - Visor de imágenes</DisplayName>
     <PublisherDisplayName>@PUBLISHER_DISPLAY@</PublisherDisplayName>
     <Logo>Assets\\StoreLogo.png</Logo>
   </Properties>
   <Dependencies>
     <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0"/>
   </Dependencies>
-  <Resources>
-    <Resource Language="es-ES"/>
+  <Resources>{resources}
   </Resources>
   <Applications>
     <Application Id="Visor" Executable="Visor.exe" EntryPoint="Windows.FullTrustApplication">
