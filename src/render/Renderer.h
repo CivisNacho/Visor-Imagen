@@ -62,6 +62,8 @@ public:
     // Compila por adelantado los shaders de D2D del primer frame y presenta el fondo.
     // Se llama mientras el primer archivo se decodifica, con el hilo de UI ocioso.
     void warmUp(D2D1_COLOR_F background, const std::function<bool()>& stop);
+    // Presenta solo el fondo: la próxima vez que se muestre la ventana no aparece la imagen anterior.
+    bool clear(D2D1_COLOR_F background);
     // Dibuja la escena fuera de pantalla y la guarda como PNG (modo --bench --dump, para pruebas).
     // En HDR, el PNG es la salida scRGB vista en SDR (recortada en el blanco SDR) y lastDumpPeakNits
     // dice la luminancia máxima que se habría enviado a la pantalla.
@@ -80,6 +82,7 @@ private:
     static constexpr int kTileUploadsPerFrame = 8;  // ~8 MB por fotograma
 
     void createTarget();
+    void prepareImages(const Scene& scene);
     void draw(const Scene& scene);  // entre BeginDraw y EndDraw
     // Con salida HDR o perfil ICC la escena se dibuja en una textura intermedia y un pase final la
     // convierte al espacio de la pantalla.

@@ -1,0 +1,4 @@
+// Los archivos de Visor (payload.cab, generado al compilar). Solo en el instalador, no en el desinstalador.
+#include "setup/resource.h"
+
+IDR_PAYLOAD RCDATA "payload.cab"

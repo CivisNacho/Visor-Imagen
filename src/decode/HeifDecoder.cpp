@@ -1,13 +1,13 @@
 #include "decode/HeifDecoder.h"
 
 #include "decode/ColorManager.h"
+#include "decode/Parallel.h"
 
 #include <libheif/heif.h>
 
 #include <algorithm>
 #include <cstring>
 #include <memory>
-#include <thread>
 #include <vector>
 
 HeifDecoder::HeifDecoder(std::span<const uint8_t> bytes) : bytes_(bytes) {}
@@ -23,7 +23,7 @@ bool HeifDecoder::readInfo(ImageInfo& info) {
     context_ = heif_context_alloc();
     if (!context_)
         return false;
-    heif_context_set_max_decoding_threads(context_, int(std::max(1u, std::thread::hardware_concurrency())));
+    heif_context_set_max_decoding_threads(context_, int(AvailableProcessors()));
     if (heif_context_read_from_memory_without_copy(context_, bytes_.data(), bytes_.size(), nullptr).code != heif_error_Ok ||
         heif_context_get_primary_image_handle(context_, &handle_).code != heif_error_Ok)
         return false;
@@ -111,45 +111,49 @@ bool HeifDecoder::decode(const DecodeTarget& target, uint32_t denominator, const
 
     if (toSdr && target.format == PixelFormat::Rgba16F) {
         // Pantalla HDR: luz lineal sin tone-mapping, en la curva sRGB extendida y float de 16 bits.
-        std::vector<uint64_t> wide(static_cast<size_t>(width));
-        for (int y = 0; y < height; ++y) {
-            const auto* p = reinterpret_cast<const uint16_t*>(pixels + size_t(y) * stride);
-            for (int x = 0; x < width; ++x, p += 4) {
-                float lin[3];
-                toSdr->linear(p[0] / maxCode, p[1] / maxCode, p[2] / maxCode, lin);
-                const float a = std::min(1.0f, p[3] / maxCode);
-                const float k = premultiplied_ ? 1.0f : a;
-                wide[x] = uint64_t(FloatToHalf(EncodeExtendedSrgb(lin[0]) * k)) |
-                          uint64_t(FloatToHalf(EncodeExtendedSrgb(lin[1]) * k)) << 16 |
-                          uint64_t(FloatToHalf(EncodeExtendedSrgb(lin[2]) * k)) << 32 | uint64_t(FloatToHalf(a)) << 48;
+        ParallelRows(uint32_t(width), uint32_t(height), [&](uint32_t y0, uint32_t y1) {
+            std::vector<uint64_t> wide(static_cast<size_t>(width));
+            for (uint32_t y = y0; y < y1; ++y) {
+                const auto* p = reinterpret_cast<const uint16_t*>(pixels + size_t(y) * stride);
+                for (int x = 0; x < width; ++x, p += 4) {
+                    float lin[3];
+                    toSdr->linear(p[0] / maxCode, p[1] / maxCode, p[2] / maxCode, lin);
+                    const float a = std::min(1.0f, p[3] / maxCode);
+                    const float k = premultiplied_ ? 1.0f : a;
+                    wide[x] = uint64_t(FloatToHalf(EncodeExtendedSrgb(lin[0]) * k)) |
+                              uint64_t(FloatToHalf(EncodeExtendedSrgb(lin[1]) * k)) << 16 |
+                              uint64_t(FloatToHalf(EncodeExtendedSrgb(lin[2]) * k)) << 32 | uint64_t(FloatToHalf(a)) << 48;
+                }
+                std::memcpy(target.data + size_t(y) * target.pitch, wide.data(), wide.size() * 8);
             }
-            std::memcpy(target.data + size_t(y) * target.pitch, wide.data(), wide.size() * 8);
-        }
+        });
         return true;
     }
 
-    std::vector<uint8_t> row(size_t(width) * 4);
-    for (int y = 0; y < height; ++y) {
-        const uint8_t* src = pixels + size_t(y) * stride;
-        if (toSdr) {
-            const auto* p = reinterpret_cast<const uint16_t*>(src);
-            for (int x = 0; x < width; ++x, p += 4) {
-                toSdr->convert(p[0] / maxCode, p[1] / maxCode, p[2] / maxCode, &row[x * 4]);
-                row[x * 4 + 3] = uint8_t(std::min(255.0f, p[3] / maxCode * 255.0f + 0.5f));
+    ParallelRows(uint32_t(width), uint32_t(height), [&](uint32_t y0, uint32_t y1) {
+        std::vector<uint8_t> row(size_t(width) * 4);
+        for (uint32_t y = y0; y < y1; ++y) {
+            const uint8_t* src = pixels + size_t(y) * stride;
+            if (toSdr) {
+                const auto* p = reinterpret_cast<const uint16_t*>(src);
+                for (int x = 0; x < width; ++x, p += 4) {
+                    toSdr->convert(p[0] / maxCode, p[1] / maxCode, p[2] / maxCode, &row[x * 4]);
+                    row[x * 4 + 3] = uint8_t(std::min(255.0f, p[3] / maxCode * 255.0f + 0.5f));
+                }
+            } else if (transform) {
+                transform->apply(src, uint32_t(row.size()), row.data(), uint32_t(row.size()), uint32_t(width), 1);
+            } else {
+                for (int x = 0; x < width; ++x) {
+                    row[x * 4 + 0] = src[x * 4 + 2];
+                    row[x * 4 + 1] = src[x * 4 + 1];
+                    row[x * 4 + 2] = src[x * 4 + 0];
+                    row[x * 4 + 3] = src[x * 4 + 3];
+                }
             }
-        } else if (transform) {
-            transform->apply(src, uint32_t(row.size()), row.data(), uint32_t(row.size()), uint32_t(width), 1);
-        } else {
-            for (int x = 0; x < width; ++x) {
-                row[x * 4 + 0] = src[x * 4 + 2];
-                row[x * 4 + 1] = src[x * 4 + 1];
-                row[x * 4 + 2] = src[x * 4 + 0];
-                row[x * 4 + 3] = src[x * 4 + 3];
-            }
+            if (!premultiplied_)
+                PremultiplyBgra(row.data(), uint32_t(width));
+            std::memcpy(target.data + size_t(y) * target.pitch, row.data(), row.size());
         }
-        if (!premultiplied_)
-            PremultiplyBgra(row.data(), uint32_t(width));
-        std::memcpy(target.data + size_t(y) * target.pitch, row.data(), row.size());
-    }
+    });
     return true;
 }

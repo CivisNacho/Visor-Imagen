@@ -262,10 +262,13 @@ void Renderer::warmUp(D2D1_COLOR_F background, const std::function<bool()>& stop
     dc->SetTarget(nullptr);
     if (stop())
         return;
+    clear(background);
+}
 
+bool Renderer::clear(D2D1_COLOR_F background) {
     Scene empty;
     empty.background = background;
-    render(empty);
+    return render(empty);
 }
 
 void Renderer::waitFrame() {
@@ -291,6 +294,7 @@ bool Renderer::render(const Scene& scene) {
     const auto drawStart = Clock::now();
     lastWaitMs = std::chrono::duration<double, std::milli>(drawStart - waitStart).count();
     auto* dc = gpu_.dc();
+    prepareImages(scene);
     dc->SetTarget(composited() ? sceneBitmap_.get() : target_.get());
     {
         VISOR_TRACE_SCOPE("DrawScene");
@@ -332,6 +336,7 @@ bool Renderer::renderToFile(const Scene& scene, const std::wstring& path) {
     if (failed("CreateBitmap", dc->CreateBitmapFromDxgiSurface(sceneTexture.query<IDXGISurface>().get(), &targetProps,
                                                                 target.put())))
         return false;
+    prepareImages(scene);
     dc->SetTarget(target.get());
     dc->BeginDraw();
     draw(scene);
@@ -407,6 +412,13 @@ bool Renderer::renderToFile(const Scene& scene, const std::wstring& path) {
            !failed("Frame", frame->SetSize(width_, height_)) && !failed("Frame", frame->SetPixelFormat(&pixelFormat)) &&
            !failed("Write", frame->WritePixels(height_, pitch, pitch * height_, pixels.data())) &&
            !failed("Commit", frame->Commit()) && !failed("Commit", encoder->Commit());
+}
+
+void Renderer::prepareImages(const Scene& scene) {
+    if (scene.image)
+        scene.image->prepare(gpu_, scene.zoom);
+    if (scene.fadeFrom)
+        scene.fadeFrom->prepare(gpu_, scene.fadeZoom);
 }
 
 void Renderer::draw(const Scene& scene) {

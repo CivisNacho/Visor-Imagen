@@ -54,6 +54,8 @@ public:
     void release(std::unique_ptr<HostProcess> host);
     // Lanza un proceso en segundo plano si no hay ninguno libre (carpeta con PSD/HEIC a la vista).
     void prewarm();
+    // Termina los que no se están usando (el visor pasa a segundo plano).
+    void releaseIdle();
 
 private:
     HostPool();

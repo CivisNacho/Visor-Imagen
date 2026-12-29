@@ -1,6 +1,7 @@
 #include "decode/WicDecoder.h"
 
 #include "decode/ColorManager.h"
+#include "decode/Parallel.h"
 
 #include <propvarutil.h>
 
@@ -112,11 +113,13 @@ bool WicDecoder::decode(const DecodeTarget& target, uint32_t denominator, const 
     if (FAILED(WICConvertBitmapSource(GUID_WICPixelFormat32bppBGRA, frame_.get(), source.put())) ||
         FAILED(source->CopyPixels(nullptr, stride, UINT(bgra.size()), bgra.data())))
         return false;
-    std::vector<uint8_t> row(stride);
-    for (UINT y = 0; y < height; ++y) {
-        transform->apply(bgra.data() + size_t(y) * stride, stride, row.data(), stride, width, 1);
-        PremultiplyBgra(row.data(), width);
-        std::memcpy(target.data + size_t(y) * target.pitch, row.data(), stride);
-    }
+    ParallelRows(width, height, [&](uint32_t y0, uint32_t y1) {
+        std::vector<uint8_t> row(stride);
+        for (uint32_t y = y0; y < y1; ++y) {
+            transform->apply(bgra.data() + size_t(y) * stride, stride, row.data(), stride, width, 1);
+            PremultiplyBgra(row.data(), width);
+            std::memcpy(target.data + size_t(y) * target.pitch, row.data(), stride);
+        }
+    });
     return true;
 }

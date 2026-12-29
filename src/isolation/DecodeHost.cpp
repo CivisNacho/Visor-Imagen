@@ -219,6 +219,15 @@ void HostPool::prewarm() {
     });
 }
 
+void HostPool::releaseIdle() {
+    prewarmer_ = {};  // si se está lanzando uno, se espera a tenerlo para terminarlo también
+    std::vector<std::unique_ptr<HostProcess>> idle;  // se terminan fuera del mutex
+    std::lock_guard lock(mutex_);
+    idle.swap(idle_);
+    live_ -= int(idle.size());
+    available_.notify_all();
+}
+
 void HostPool::release(std::unique_ptr<HostProcess> host) {
     std::lock_guard lock(mutex_);
     if (host && host->alive())

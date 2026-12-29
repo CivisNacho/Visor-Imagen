@@ -26,6 +26,17 @@ chino tradicional o simplificado, japonés o hindi (en cualquier otro, inglés).
 `Visor.exe --lang en [archivo]` (`es`, `en`, `fr`, `de`, `it`, `pt`, `zh-Hant`, `zh-Hans`, `ja`, `hi`).
 Los textos están en `src/i18n/Strings.def`: una línea por texto y una columna por idioma.
 
+### Instalador
+
+`packaging\make-setup.ps1` genera `build\setup\VisorSetup-<versión>-x64.exe`: un solo archivo que instala Visor en
+`%LOCALAPPDATA%\Programs\Visor` para el usuario actual, sin administrador, con acceso en el menú Inicio y entrada en
+Aplicaciones instaladas. Tiene dos casillas: usarlo como visor predeterminado (registra los formatos y abre
+Configuración, donde hay que confirmarlo) y permitir que se ejecute en segundo plano (`--startup on`). Al reinstalar,
+las casillas empiezan como esté configurado y la copia anterior se sustituye; si algo falla, se conserva.
+
+Sin ventanas: `VisorSetup.exe /silent [/default] [/background]` y `VisorUninstall.exe /silent`. No está firmado, así
+que SmartScreen avisa si se descarga de Internet. El código está en `src/setup`.
+
 ### Visor predeterminado
 
 ```bash
@@ -66,6 +77,23 @@ automática del color), la salida pasa por una LUT 3D sRGB → perfil (Little CM
 El dispositivo D3D11 (100–200 ms en el driver) se crea en otro hilo mientras se muestra la ventana y
 empieza a decodificarse la primera imagen, que mientras tanto se escribe en RAM y se copia a la
 textura al final. La ventana es visible a los ~85 ms de lanzar el proceso.
+
+### Visor residente
+
+`Visor.exe --resident` arranca oculto, con la ventana, el dispositivo gráfico y los shaders ya creados. Al abrir una
+imagen, el `Visor.exe` que lanza el Explorador le pasa la ruta (`WM_COPYDATA`) y termina; al cerrar la ventana, el
+residente suelta la imagen, la carpeta y los procesos aislados, y vuelve a ocultarse. Si ya está mostrando una imagen,
+la siguiente se abre en su propio proceso, como sin residente. Solo atiende a su mismo ejecutable (la misma ruta).
+
+Oculto tiene prioridad de memoria muy baja y EcoQoS: si falta RAM, Windows le retira sus páginas antes que a los demás,
+sin cerrarlo. `Visor.exe --resident-exit` lo termina (o, si muestra una imagen, al cerrarla).
+
+`Visor.exe --startup on` lo pone en marcha y lo inicia con Windows (clave `Run` del usuario actual, sin administrador);
+`Visor.exe --startup off` lo termina y deja de iniciarlo. No tiene icono en la bandeja: se ve en el Administrador de
+tareas, en los procesos en segundo plano. También se puede desactivar en Configuración > Aplicaciones > Inicio o en el
+Administrador de tareas. No está disponible en el paquete MSIX. `--unregister` también lo quita.
+
+`tools\residente.ps1 <imágenes>` compara abrir cada imagen con y sin residente, y tras quitarle toda la RAM.
 
 ### Decodificación aislada
 

@@ -2,6 +2,8 @@
 
 #include "decode/ColorManager.h"
 #include "decode/Exif.h"
+#include "decode/JpegSplit.h"
+#include "decode/Parallel.h"
 
 #include <turbojpeg.h>
 
@@ -15,7 +17,6 @@
 #include <new>
 #include <numeric>
 #include <optional>
-#include <thread>
 
 #include <jpeglib.h>
 
@@ -96,12 +97,11 @@ constexpr uint64_t kStripsFromPixels = 1'000'000;
 // sus intervalos renumerados), cada una en un hilo. La franja arranca un periodo de reinicio antes y acaba
 // una fila de MCU después, y esas filas se descartan: el suavizado del croma (fancy upsampling) ve así los
 // mismos vecinos y el resultado es idéntico al de una sola pasada.
-// nullopt si el archivo no se presta (sin DRI, progresivo, truncado, pequeño…): decide la pasada única.
+// Sin marcadores de reinicio, las franjas las prepara SplitJpeg.
+// nullopt si el archivo no se presta (progresivo, truncado, pequeño…): decide la pasada única.
 std::optional<bool> DecompressStrips(std::span<const uint8_t> b, JSAMPARRAY rows, uint32_t width, uint32_t height,
                                      uint32_t denominator, J_COLOR_SPACE space, const std::stop_token& stop,
                                      const ColorTransform* transform) {
-    if (uint64_t(width) * height < kStripsFromPixels)
-        return std::nullopt;
     size_t pos = 2, sof = 0, headerEnd = 0;
     uint32_t restart = 0, components = 0, jpegW = 0, jpegH = 0, hMax = 1, vMax = 1;
     while (pos + 4 <= b.size() && b[pos] == 0xFF) {
@@ -137,11 +137,31 @@ std::optional<bool> DecompressStrips(std::span<const uint8_t> b, JSAMPARRAY rows
         }
         pos += 2 + length;
     }
-    if (!headerEnd || !restart || !jpegW || !jpegH || hMax > 4 || vMax > 4)
+    if (!headerEnd || !jpegW || !jpegH || hMax > 4 || vMax > 4)
         return std::nullopt;
 
     // Un barrido de un solo componente tiene MCU de un bloque, sea cual sea su muestreo.
     const uint32_t mcuW = components == 1 ? 8 : 8 * hMax, mcuH = components == 1 ? 8 : 8 * vMax;
+    const size_t stagingBytes = transform ? size_t(width) * 4 * kStagedRows : 0;
+    if (!restart) {
+        const auto result = SplitJpeg(b.first(headerEnd), b.subspan(headerEnd), [&](const JpegStrip& strip) {
+            const uint32_t rowsPerMcu = mcuH / denominator;
+            const uint32_t keepLast = std::min(strip.keepLast * rowsPerMcu, height);
+            std::vector<uint8_t> scratch(size_t(width) * 4), staging(stagingBytes);
+            std::vector<JSAMPROW> stripRows((strip.height + denominator - 1) / denominator);
+            for (uint32_t j = 0; j < stripRows.size(); ++j) {
+                const uint32_t y = strip.firstRow * rowsPerMcu + j;
+                stripRows[j] = y >= strip.keepFirst * rowsPerMcu && y < keepLast ? rows[y] : scratch.data();
+            }
+            return DecompressRows(strip.jpeg, stripRows.data(), width, uint32_t(stripRows.size()), denominator, space, stop,
+                                  transform, staging.data());
+        }, stop);
+        if (result == SplitResult::Unsuitable)
+            return std::nullopt;
+        return result == SplitResult::Done;
+    }
+    if (uint64_t(width) * height < kStripsFromPixels)
+        return std::nullopt;
     const uint32_t mcusPerRow = (jpegW + mcuW - 1) / mcuW, mcuRows = (jpegH + mcuH - 1) / mcuH;
     // Inicio de cada intervalo (tras SOS o tras su RST). Un archivo truncado o con barridos extra se deja a
     // la pasada única, que sabe mostrar lo que haya.
@@ -171,7 +191,7 @@ std::optional<bool> DecompressStrips(std::span<const uint8_t> b, JSAMPARRAY rows
     // Las franjas empiezan en filas de MCU donde también empieza un intervalo: múltiplos de `period`.
     const uint32_t period = restart / std::gcd(restart, mcusPerRow);
     // Al menos 4 periodos por franja: las filas que se decodifican de más no deben pesar.
-    const uint32_t count = std::min({std::max(1u, std::thread::hardware_concurrency()), 16u, mcuRows / (4 * period)});
+    const uint32_t count = std::min(AvailableProcessors(), mcuRows / (4 * period));
     if (count < 2)
         return std::nullopt;
     std::vector<uint32_t> bounds{0};
@@ -202,7 +222,7 @@ std::optional<bool> DecompressStrips(std::span<const uint8_t> b, JSAMPARRAY rows
             const uint32_t outCount = (subH + denominator - 1) / denominator;
             const uint32_t keepFirst = bounds[k] * mcuH / denominator;
             const uint32_t keepLast = k + 1 == count ? height : bounds[k + 1] * mcuH / denominator;
-            std::vector<uint8_t> scratch(size_t(width) * 4), staging(transform ? size_t(width) * 4 * kStagedRows : 0);
+            std::vector<uint8_t> scratch(size_t(width) * 4), staging(stagingBytes);
             std::vector<JSAMPROW> stripRows(outCount);
             for (uint32_t j = 0; j < outCount; ++j) {
                 const uint32_t y = outFirst + j;
@@ -215,12 +235,7 @@ std::optional<bool> DecompressStrips(std::span<const uint8_t> b, JSAMPARRAY rows
         }
     };
     std::vector<char> ok(count);
-    {
-        std::vector<std::jthread> threads;
-        for (uint32_t k = 1; k < count; ++k)
-            threads.emplace_back([&, k] { ok[k] = decodeStrip(k); });
-        ok[0] = decodeStrip(0);
-    }
+    ParallelFor(count, [&](uint32_t k) { ok[k] = decodeStrip(k); });
     if (stop.stop_requested())
         return false;
     if (!std::ranges::all_of(ok, [](char c) { return c != 0; }))

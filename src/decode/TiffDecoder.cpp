@@ -1,6 +1,7 @@
 #include "decode/TiffDecoder.h"
 
 #include "decode/ColorManager.h"
+#include "decode/Parallel.h"
 
 #include <tiffio.h>
 
@@ -104,33 +105,69 @@ bool TiffDecoder::readInfo(ImageInfo& info) {
 }
 
 bool TiffDecoder::decode(const DecodeTarget& target, uint32_t /*denominator*/, const std::stop_token& stop) {
+    if (!tif_)
+        return false;
+    const auto transform = alpha_ ? nullptr : ColorTransform::Create(icc_, ColorInput::Bgra8);
+    // Por bandas, para no duplicar en RAM las imágenes gigantes.
+    uint32_t bandRows = uint32_t(std::clamp<uint64_t>((16ull << 20) / (uint64_t(width_) * 4), 1, height_));
+    // Las tiras (o filas de teselas) se comprimen por separado: cada hilo decodifica bandas de tiras enteras.
+    uint32_t unit = 0;
+    if (!TIFFGetField(tif_, TIFFIsTiled(tif_) ? TIFFTAG_TILELENGTH : TIFFTAG_ROWSPERSTRIP, &unit) || unit == 0)
+        unit = height_;
+    uint32_t threads = 1;
+    if (unit <= bandRows) {
+        constexpr uint64_t kBandPixels = 512 * 1024;
+        const uint32_t rows = uint32_t(std::min<uint64_t>(bandRows, kBandPixels / width_ + 1));
+        bandRows = std::max(rows / unit, 1u) * unit;
+        threads = std::min((height_ - 1) / bandRows + 1, AvailableProcessors());
+    }
+    std::atomic<uint32_t> next = 0;
+    std::atomic<bool> failed = false;
+    ParallelFor(threads, [&](uint32_t k) {
+        if (failed || uint64_t(next) * bandRows >= height_)
+            return;
+        if (k == 0) {
+            if (!decodeBands(target, transform.get(), bandRows, next, failed, stop))
+                failed = true;
+            return;
+        }
+        TiffDecoder decoder(bytes_);  // libtiff no admite varios hilos con el mismo TIFF abierto
+        ImageInfo info;
+        if (!decoder.readInfo(info) || !decoder.decodeBands(target, transform.get(), bandRows, next, failed, stop))
+            failed = true;
+    });
+    return !failed;
+}
+
+// Decodifica las bandas que queden por hacer. false si alguna falla o se cancela.
+bool TiffDecoder::decodeBands(const DecodeTarget& target, const ColorTransform* transform, uint32_t bandRows,
+                              std::atomic<uint32_t>& next, const std::atomic<bool>& failed, const std::stop_token& stop) {
     char message[1024];
     TIFFRGBAImage image{};
-    if (!tif_ || !TIFFRGBAImageBegin(&image, tif_, 0, message))
+    if (!TIFFRGBAImageBegin(&image, tif_, 0, message))
         return false;
     const auto end = std::unique_ptr<TIFFRGBAImage, decltype(&TIFFRGBAImageEnd)>(&image, TIFFRGBAImageEnd);
-    // Píxeles en el orden almacenado: la orientación la aplica la vista, como el EXIF.
+    // Píxeles en el orden almacenado: la orientación la aplica la vista, como el EXIF. Salida RGBA premultiplicada.
     image.req_orientation = image.orientation;
-    // Por bandas, para no duplicar en RAM las imágenes gigantes. Salida RGBA premultiplicada.
-    const auto transform = alpha_ ? nullptr : ColorTransform::Create(icc_, ColorInput::Bgra8);
-    const uint32_t bandRows = uint32_t(std::clamp<uint64_t>((16ull << 20) / (uint64_t(width_) * 4), 1, height_));
-    std::vector<uint32_t> band(size_t(width_) * bandRows);
-    for (uint32_t y = 0; y < height_; y += bandRows) {
-        if (stop.stop_requested())
+    std::vector<uint32_t> band(size_t(width_) * std::min(bandRows, height_));
+    for (uint64_t y; (y = uint64_t(next++) * bandRows) < height_;) {
+        if (failed || stop.stop_requested())
             return false;
-        const uint32_t rows = std::min(bandRows, height_ - y);
+        const uint32_t rows = uint32_t(std::min<uint64_t>(bandRows, height_ - y));
         image.row_offset = int(y);
         image.col_offset = 0;
         if (!TIFFRGBAImageGet(&image, band.data(), width_, rows))
             return false;
         for (uint32_t& p : band)  // RGBA → BGRA
             p = (p & 0xFF00FF00u) | ((p & 0xFFu) << 16) | ((p >> 16) & 0xFFu);
-        uint8_t* out = target.data + size_t(y) * target.pitch;
-        if (transform) {
-            transform->apply(reinterpret_cast<const uint8_t*>(band.data()), width_ * 4, out, target.pitch, width_, rows);
-        } else {
-            for (uint32_t r = 0; r < rows; ++r)
-                std::memcpy(out + size_t(r) * target.pitch, band.data() + size_t(r) * width_, size_t(width_) * 4);
+        const auto* src = reinterpret_cast<const uint8_t*>(band.data());
+        const uint32_t stride = width_ * 4;
+        for (uint32_t r = 0; r < rows; ++r, src += stride) {
+            uint8_t* out = target.data + size_t(y + r) * target.pitch;
+            if (transform)
+                transform->apply(src, stride, out, target.pitch, width_, 1);
+            else
+                std::memcpy(out, src, stride);
         }
     }
     return true;

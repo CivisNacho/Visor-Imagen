@@ -213,6 +213,19 @@ void Overlay::showToast(std::wstring text, double now) {
     toastUntil_ = now + kToastTime;
 }
 
+void Overlay::reset() {
+    onMouseLeave();
+    onRelease();
+    infoVisible_ = helpVisible_ = moving_ = false;
+    chromeAlpha_ = infoSlide_ = helpAlpha_ = infoScroll_ = infoScrollTarget_ = tipAlpha_ = 0;
+    navAlpha_[0] = navAlpha_[1] = 0;
+    std::ranges::fill(hover_, 0.0f);
+    std::ranges::fill(press_, 0.0f);
+    tipHover_ = tipAction_ = UiAction::None;
+    toast_.clear();
+    toastStart_ = toastUntil_ = loadingSince_ = -1;
+}
+
 bool Overlay::update(const OverlayModel& model, double now) {
     hasImage_ = model.hasImage;
     float dt = float(std::clamp(now - lastUpdate_, 0.0, 0.1));

@@ -1,0 +1,12 @@
+#pragma once
+
+#define IDI_APP 1
+#define IDR_PAYLOAD 2
+#define IDD_SETUP 100
+#define IDC_TITLE 101
+#define IDC_MESSAGE 102
+#define IDC_DEFAULT 103
+#define IDC_DEFAULT_NOTE 104
+#define IDC_BACKGROUND 105
+#define IDC_BACKGROUND_NOTE 106
+#define IDC_PROGRESS 107

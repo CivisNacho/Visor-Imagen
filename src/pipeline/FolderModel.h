@@ -15,6 +15,8 @@ class FolderModel {
 public:
     // Vuelve enseguida, con solo el archivo abierto (o vacío si no existe): la carpeta llega con el primer aviso.
     void open(const std::wstring& filePath, HWND notify, UINT message);
+    // Deja de vigilar la carpeta (que se puede borrar o expulsar su unidad) y olvida la lista.
+    void close();
     // Recoge la última lista, si hay una nueva, conservando el archivo actual; si se borró, se queda en la misma
     // posición.
     bool update();

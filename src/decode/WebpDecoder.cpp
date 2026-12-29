@@ -2,6 +2,7 @@
 
 #include "decode/ColorManager.h"
 #include "decode/Exif.h"
+#include "decode/Parallel.h"
 
 #include <webp/decode.h>
 #include <webp/demux.h>
@@ -82,16 +83,18 @@ bool WebpDecoder::decode(const DecodeTarget& target, uint32_t denominator, const
     if (direct)
         return true;
 
-    std::vector<uint8_t> row(stride);
-    for (uint32_t y = 0; y < height_; ++y) {
-        const uint8_t* src = buffer.data() + size_t(y) * stride;
-        if (transform) {
-            transform->apply(src, stride, row.data(), stride, width_, 1);
-            PremultiplyBgra(row.data(), width_);
-            src = row.data();
+    ParallelRows(width_, height_, [&](uint32_t y0, uint32_t y1) {
+        std::vector<uint8_t> row(stride);
+        for (uint32_t y = y0; y < y1; ++y) {
+            const uint8_t* src = buffer.data() + size_t(y) * stride;
+            if (transform) {
+                transform->apply(src, stride, row.data(), stride, width_, 1);
+                PremultiplyBgra(row.data(), width_);
+                src = row.data();
+            }
+            std::memcpy(target.data + size_t(y) * target.pitch, src, stride);
         }
-        std::memcpy(target.data + size_t(y) * target.pitch, src, stride);
-    }
+    });
     return true;
 }
 

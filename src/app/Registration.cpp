@@ -12,6 +12,9 @@ namespace {
 
 constexpr wchar_t kAppName[] = L"Visor";  // nombre en RegisteredApplications (y en registeredAppUser=)
 constexpr wchar_t kCapabilities[] = L"Software\\Visor\\Capabilities";
+constexpr wchar_t kRun[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+// Lo que el usuario decide en Configuración o en el Administrador de tareas: bit 0 del primer byte, desactivada.
+constexpr wchar_t kRunApproved[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 constexpr wchar_t kApplication[] = L"Software\\Classes\\Applications\\Visor.exe";
 
 struct Format {
@@ -51,7 +54,39 @@ bool SetEmpty(const std::wstring& key, const wchar_t* name) {
     return RegSetKeyValueW(HKEY_CURRENT_USER, key.c_str(), name, REG_NONE, nullptr, 0) == ERROR_SUCCESS;
 }
 
+std::wstring StartupCommand() {
+    return L"\"" + ExePath() + L"\" --resident";
+}
+
+// La orden guardada en ese valor («"exe" argumentos») apunta a un exe que ya no existe.
+bool PointsToMissingExe(const std::wstring& key, const wchar_t* name) {
+    wchar_t command[32768];
+    DWORD size = sizeof(command);
+    if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), name, RRF_RT_REG_SZ, nullptr, command, &size) != ERROR_SUCCESS)
+        return false;
+    std::wstring exe = command;
+    if (exe.empty() || exe[0] != L'"')
+        return false;
+    exe = exe.substr(1, exe.find(L'"', 1) - 1);
+    return GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES;
+}
+
 }  // namespace
+
+bool SetStartWithWindows(bool enabled) {
+    if (!enabled) {
+        const LSTATUS status = RegDeleteKeyValueW(HKEY_CURRENT_USER, kRun, kAppName);
+        return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND;
+    }
+    if (!SetString(kRun, kAppName, StartupCommand()))
+        return false;
+    BYTE approved[12]{};
+    DWORD size = sizeof(approved);
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunApproved, kAppName, RRF_RT_REG_BINARY, nullptr, approved, &size) == ERROR_SUCCESS &&
+        (approved[0] & 1))
+        ShellExecuteW(nullptr, L"open", L"ms-settings:startupapps", nullptr, nullptr, SW_SHOWNORMAL);
+    return true;
+}
 
 bool RegisterFileAssociations() {
     const std::wstring exe = ExePath();
@@ -106,17 +141,12 @@ void UnregisterFileAssociations() {
 }
 
 void RefreshFileAssociations() {
-    // Una lectura de registro (microsegundos): solo se reescribe si Visor ya estaba registrado.
-    wchar_t current[32768];
-    DWORD size = sizeof(current);
-    const std::wstring key = std::wstring(kApplication) + L"\\shell\\open\\command";
-    if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, current, &size) != ERROR_SUCCESS)
-        return;
-    // Solo si el exe registrado ya no existe: otra copia (p. ej. la build Debug) no se apropia del registro.
-    std::wstring registered = current;
-    registered = registered.substr(1, registered.find(L'"', 1) - 1);
-    if (GetFileAttributesW(registered.c_str()) == INVALID_FILE_ATTRIBUTES)
+    // Dos lecturas de registro (microsegundos): solo se reescribe lo que ya estaba registrado, y solo si ese exe ya
+    // no existe: otra copia (p. ej. la build Debug) no se apropia del registro.
+    if (PointsToMissingExe(std::wstring(kApplication) + L"\\shell\\open\\command", nullptr))
         RegisterFileAssociations();
+    if (PointsToMissingExe(kRun, kAppName))
+        SetString(kRun, kAppName, StartupCommand());
 }
 
 void OpenDefaultAppsSettings() {

@@ -10,7 +10,12 @@ bool RegisterFileAssociations();
 // Borra todo lo escrito por RegisterFileAssociations.
 void UnregisterFileAssociations();
 
-// Si Visor está registrado pero ese exe ya no existe (se movió), lo registra con la ruta actual.
+// Inicio con Windows (HKCU, clave Run): `Visor.exe --resident` al iniciar sesión, o deja de hacerlo. También se
+// puede desactivar en Configuración > Aplicaciones > Inicio o en el Administrador de tareas; si está desactivado
+// allí, esa decisión se respeta y se abre la página para cambiarla. Devuelve false si falla.
+bool SetStartWithWindows(bool enabled);
+
+// Si Visor está registrado (formatos o inicio con Windows) pero ese exe ya no existe, lo registra con la ruta actual.
 void RefreshFileAssociations();
 
 // Abre la página de Visor en Configuración > Aplicaciones > Aplicaciones predeterminadas.

@@ -2,11 +2,20 @@
 
 #include "decode/ColorManager.h"
 #include "decode/Exif.h"
+#include "decode/Parallel.h"
 
 #include <spng.h>
+#include <zlib.h>
 
 #include <algorithm>
+#include <array>
+#include <condition_variable>
+#include <cstring>
+#include <memory>
+#include <mutex>
 #include <new>
+#include <thread>
+#include <utility>
 #if defined(_M_X64) || defined(_M_IX86)
 #include <emmintrin.h>
 #endif
@@ -29,13 +38,17 @@ void WriteChunk(std::vector<uint8_t>& out, const char* type, std::span<const uin
     WriteBe32(out, 0);
 }
 
+// Tolerante con CRC incorrectos, como la mayoría de visores; límites para chunks maliciosos.
+void Configure(spng_ctx* ctx) {
+    spng_set_crc_action(ctx, SPNG_CRC_USE, SPNG_CRC_USE);
+    spng_set_chunk_limits(ctx, size_t(64) << 20, size_t(256) << 20);
+}
+
 spng_ctx* NewContext(std::span<const uint8_t> bytes) {
     spng_ctx* ctx = spng_ctx_new(0);
     if (!ctx)
         throw std::bad_alloc();
-    // Tolerante con CRC incorrectos, como la mayoría de visores; límites para chunks maliciosos.
-    spng_set_crc_action(ctx, SPNG_CRC_USE, SPNG_CRC_USE);
-    spng_set_chunk_limits(ctx, size_t(64) << 20, size_t(256) << 20);
+    Configure(ctx);
     spng_set_png_buffer(ctx, bytes.data(), bytes.size());
     return ctx;
 }
@@ -88,6 +101,191 @@ void AccumulateBlocks(const uint8_t* p, uint16_t* sums, uint32_t width) {
         sums[2] = uint16_t(sums[2] + q[2]), sums[3] = uint16_t(sums[3] + q[3]);
     }
 }
+
+// Descomprime los IDAT en otro hilo mientras el que llama deshace los filtros y convierte el color: la descompresión,
+// que es lo que más tarda, no se puede repartir. spng lee de aquí el mismo PNG, con los datos ya descomprimidos en
+// bloques deflate sin comprimir, y sigue haciendo todo lo demás.
+class InflatedPng {
+public:
+    // Vacío si no compensa (pequeño) o el archivo no es lo que se espera: spng lo lee entero, como siempre.
+    static std::unique_ptr<InflatedPng> Create(std::span<const uint8_t> bytes, uint64_t rawSize) {
+        if (rawSize > kMaxRawBytes || AvailableProcessors() < 2)
+            return nullptr;
+        std::unique_ptr<InflatedPng> png(new InflatedPng);
+        size_t compressed = 0;
+        for (size_t pos = 8; pos + 12 <= bytes.size();) {
+            const size_t length = ReadBe32(&bytes[pos]);
+            const bool idat = std::memcmp(&bytes[pos + 4], "IDAT", 4) == 0;
+            if (idat && png->idat_.empty())
+                png->pending_.assign(bytes.begin(), bytes.begin() + ptrdiff_t(pos));
+            if (idat) {  // el último puede estar truncado: se usa lo que haya
+                png->idat_.push_back(bytes.subspan(pos + 8, std::min(length, bytes.size() - pos - 8)));
+                compressed += png->idat_.back().size();
+            } else if (!png->idat_.empty()) {
+                break;
+            }
+            if (length > bytes.size() - pos - 12)
+                break;
+            pos += length + 12;
+        }
+        if (compressed < kMinCompressedBytes)
+            return nullptr;
+        png->rawLeft_ = rawSize;
+        const uint64_t blocks = (rawSize + kStoredBlock - 1) / kStoredBlock;
+        WriteBe32(png->pending_, uint32_t(2 + rawSize + blocks * 5 + 4));
+        for (const uint8_t v : {uint8_t('I'), uint8_t('D'), uint8_t('A'), uint8_t('T'), uint8_t(0x78), uint8_t(0x01)})
+            png->pending_.push_back(v);
+        png->ctx_.reset(spng_ctx_new(0));
+        if (!png->ctx_)
+            throw std::bad_alloc();
+        Configure(png->ctx_.get());
+        spng_set_png_stream(png->ctx_.get(), [](spng_ctx*, void* self, void* out, size_t length) {
+            return static_cast<InflatedPng*>(self)->read(static_cast<uint8_t*>(out), length);
+        }, png.get());
+        png->thread_ = std::jthread([self = png.get()] { self->inflateAll(); });
+        return png;
+    }
+    ~InflatedPng() {
+        std::lock_guard lock(mutex_);
+        closed_ = true;
+        changed_.notify_all();
+    }
+
+    spng_ctx* context() const { return ctx_.get(); }
+
+private:
+    static constexpr size_t kMinCompressedBytes = 128 * 1024;
+    static constexpr uint64_t kMaxRawBytes = 2'000'000'000;  // cabe en un solo IDAT
+    static constexpr size_t kStoredBlock = 65535;
+    static constexpr size_t kBufferBytes = 256 * 1024;
+
+    struct Buffer {
+        std::unique_ptr<uint8_t[]> data = std::make_unique_for_overwrite<uint8_t[]>(kBufferBytes);
+        size_t size = 0;
+    };
+
+    InflatedPng() = default;
+
+    // Hilo que descomprime. Ante un error entrega lo que haya salido, como un archivo truncado.
+    void inflateAll() {
+        z_stream stream{};
+        if (inflateInit(&stream) == Z_OK) {
+            size_t next = 0;
+            int result = Z_OK;
+            while (result == Z_OK) {
+                Buffer* buffer = nullptr;
+                {
+                    std::unique_lock lock(mutex_);
+                    changed_.wait(lock, [&] { return closed_ || written_ - consumed_ < buffers_.size(); });
+                    if (closed_)
+                        break;
+                    buffer = &buffers_[written_ % buffers_.size()];
+                }
+                stream.next_out = buffer->data.get();
+                stream.avail_out = uInt(kBufferBytes);
+                while (result == Z_OK && stream.avail_out) {
+                    if (!stream.avail_in) {
+                        if (next == idat_.size())
+                            break;
+                        stream.next_in = const_cast<Bytef*>(idat_[next].data());
+                        stream.avail_in = uInt(idat_[next++].size());
+                        continue;
+                    }
+                    result = inflate(&stream, Z_NO_FLUSH);
+                }
+                buffer->size = kBufferBytes - stream.avail_out;
+                if (stream.avail_out)
+                    result = Z_STREAM_END;  // no hay más
+                std::lock_guard lock(mutex_);
+                ++written_;
+                changed_.notify_all();
+            }
+            inflateEnd(&stream);
+        }
+        std::lock_guard lock(mutex_);
+        finished_ = true;
+        changed_.notify_all();
+    }
+
+    // Lo que pide spng: el comienzo del archivo y, después, los datos en bloques sin comprimir.
+    int read(uint8_t* out, size_t length) {
+        while (length) {
+            size_t n = std::min(length, pending_.size() - pendingUsed_);
+            if (n) {
+                std::memcpy(out, pending_.data() + pendingUsed_, n);
+                pendingUsed_ += n;
+            } else if (!blockLeft_) {
+                if (!rawLeft_) {  // suma de control y final del archivo
+                    if (std::exchange(ended_, true))
+                        return SPNG_IO_EOF;
+                    pending_.clear();
+                    pendingUsed_ = 0;
+                    WriteBe32(pending_, adler_);
+                    WriteBe32(pending_, 0);  // CRC del IDAT
+                    WriteChunk(pending_, "IEND", {});
+                    continue;
+                }
+                blockLeft_ = size_t(std::min<uint64_t>(rawLeft_, kStoredBlock));
+                rawLeft_ -= blockLeft_;
+                pending_ = {uint8_t(rawLeft_ == 0), uint8_t(blockLeft_), uint8_t(blockLeft_ >> 8), uint8_t(~blockLeft_),
+                            uint8_t(~blockLeft_ >> 8)};
+                pendingUsed_ = 0;
+            } else {
+                const Buffer* buffer = current();
+                if (!buffer)
+                    return SPNG_IO_EOF;
+                n = std::min({length, blockLeft_, buffer->size - bufferUsed_});
+                std::memcpy(out, buffer->data.get() + bufferUsed_, n);
+                adler_ = uint32_t(adler32(adler_, out, uInt(n)));
+                bufferUsed_ += n;
+                blockLeft_ -= n;
+            }
+            out += n;
+            length -= n;
+        }
+        return 0;
+    }
+
+    // El búfer que se está leyendo, con algo por leer; espera a que esté listo. nullptr si no hay más.
+    const Buffer* current() {
+        if (reading_ && bufferUsed_ < reading_->size)
+            return reading_;
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            if (reading_) {  // terminado: se devuelve al que descomprime
+                ++consumed_;
+                reading_ = nullptr;
+                changed_.notify_all();
+            }
+            changed_.wait(lock, [&] { return finished_ || consumed_ < written_; });
+            if (consumed_ == written_)
+                return nullptr;
+            reading_ = &buffers_[consumed_ % buffers_.size()];
+            bufferUsed_ = 0;
+            if (reading_->size)
+                return reading_;
+        }
+    }
+
+    struct FreeContext {
+        void operator()(spng_ctx* ctx) const { spng_ctx_free(ctx); }
+    };
+    std::vector<std::span<const uint8_t>> idat_;
+    std::vector<uint8_t> pending_;  // cabeceras que faltan por entregar
+    size_t pendingUsed_ = 0, blockLeft_ = 0, bufferUsed_ = 0;
+    uint64_t rawLeft_ = 0;
+    uint32_t adler_ = 1;
+    bool ended_ = false;
+    const Buffer* reading_ = nullptr;
+    std::unique_ptr<spng_ctx, FreeContext> ctx_;
+
+    std::array<Buffer, 4> buffers_;
+    std::mutex mutex_;  // lo que sigue
+    std::condition_variable changed_;
+    uint64_t written_ = 0, consumed_ = 0;  // búferes
+    bool finished_ = false, closed_ = false;
+    std::jthread thread_;  // el último: se espera a que acabe antes de soltar lo demás
+};
 
 }  // namespace
 
@@ -186,7 +384,16 @@ bool PngDecoder::decode(const DecodeTarget& target, uint32_t denominator, const 
     spng_ihdr ihdr{};
     if (spng_get_ihdr(ctx_, &ihdr) != 0)
         return false;
-    if (spng_decode_image(ctx_, nullptr, 0, SPNG_FMT_RGBA8, SPNG_DECODE_TRNS | SPNG_DECODE_PROGRESSIVE) != 0)
+    std::unique_ptr<InflatedPng> inflated;
+    if (ihdr.interlace_method == SPNG_INTERLACE_NONE) {
+        const uint32_t channels = ihdr.color_type == SPNG_COLOR_TYPE_TRUECOLOR         ? 3
+                                  : ihdr.color_type == SPNG_COLOR_TYPE_TRUECOLOR_ALPHA ? 4
+                                  : ihdr.color_type == SPNG_COLOR_TYPE_GRAYSCALE_ALPHA ? 2
+                                                                                       : 1;
+        inflated = InflatedPng::Create(bytes_, ((uint64_t(ihdr.width) * channels * ihdr.bit_depth + 7) / 8 + 1) * ihdr.height);
+    }
+    spng_ctx* const ctx = inflated ? inflated->context() : ctx_;
+    if (spng_decode_image(ctx, nullptr, 0, SPNG_FMT_RGBA8, SPNG_DECODE_TRNS | SPNG_DECODE_PROGRESSIVE) != 0)
         return false;
 
     const size_t rowBytes = size_t(ihdr.width) * 4;
@@ -231,11 +438,11 @@ bool PngDecoder::decode(const DecodeTarget& target, uint32_t denominator, const 
         if (stop.stop_requested())
             return false;
         spng_row_info rowInfo{};
-        err = spng_get_row_info(ctx_, &rowInfo);
+        err = spng_get_row_info(ctx, &rowInfo);
         if (err != 0)
             break;
         uint8_t* row = interlaced ? rows.data() + size_t(rowInfo.row_num) * rowBytes : rows.data();
-        err = spng_decode_row(ctx_, row, rowBytes);
+        err = spng_decode_row(ctx, row, rowBytes);
         if (!interlaced && (err == 0 || err == SPNG_EOI)) {
             store(row, rowInfo.row_num);
             ++rowsDone;

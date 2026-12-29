@@ -18,6 +18,8 @@ public:
         float inset = 0;        // maximizada: parte superior del cliente que queda fuera de la pantalla
     };
 
+    static constexpr int kDefaultWidth = 960, kDefaultHeight = 600;  // en DIP, hasta conocer la imagen
+
     void create(HINSTANCE instance, App* app);
     HWND hwnd() const { return hwnd_; }
 

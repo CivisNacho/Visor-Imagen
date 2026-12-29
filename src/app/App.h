@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/FrameTimer.h"
+#include "app/Resident.h"
 #include "app/Window.h"
 #include "pipeline/DecodeScheduler.h"
 #include "pipeline/FolderModel.h"
@@ -30,6 +31,9 @@ public:
         bool operator==(const FileStamp&) const = default;
     };
 
+    // --resident-exit: el residente termina (o, si muestra una imagen, deja de serlo y termina al cerrarla).
+    static constexpr UINT kResidentExitMessage = WM_APP + 5;
+
     int run(HINSTANCE instance, int showCommand, std::span<const std::wstring> args);
     LRESULT handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
@@ -37,6 +41,10 @@ private:
     void createGraphics(GpuDevice::D3D d3d = {});
     void onDeviceLost();
     void openFile(const std::wstring& path);
+    // Residente: se oculta y suelta todo lo de la imagen, o sale de segundo plano para mostrar otra.
+    void enterBackground();
+    void leaveBackground();
+    void trimBackground();
     void prewarmIsolation();
     void openDialog();
     void navigate(int delta);
@@ -147,6 +155,10 @@ private:
     bool trackingMouse_ = false;
     POINT lastMouse_{};
     int deviceResets_ = 0;
+
+    bool resident_ = false;    // --resident: al cerrar la ventana se oculta en vez de terminar
+    bool background_ = false;  // residente oculto, a la espera de una imagen
+    ResidentRequest request_;  // la última recibida
 
     bool showUi_ = false, showInfo_ = false, showHelp_ = false;  // pruebas con --dump
     bool bench_ = false;

@@ -38,7 +38,7 @@ void Window::create(HINSTANCE instance, App* app) {
     const UINT dpi = GetDpiForSystem();
     // Sin bitmap de redirección: todo el contenido llega por DirectComposition.
     hwnd_ = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, wc.lpszClassName, L"Visor", WS_OVERLAPPEDWINDOW,
-                            CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(960, int(dpi), 96), MulDiv(600, int(dpi), 96),
+                            CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(kDefaultWidth, int(dpi), 96), MulDiv(kDefaultHeight, int(dpi), 96),
                             nullptr, nullptr, instance, app);
     THROW_LAST_ERROR_IF_NULL(hwnd_);
     updateIcons(GetDpiForWindow(hwnd_));

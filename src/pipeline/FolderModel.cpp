@@ -47,12 +47,16 @@ std::vector<std::wstring> ReadNames(const std::wstring& directory, const std::st
 
 }  // namespace
 
-void FolderModel::open(const std::wstring& filePath, HWND notify, UINT message) {
-    watcher_ = {};  // el vigilante anterior se detiene y se une
+void FolderModel::close() {
+    watcher_ = {};  // el vigilante se detiene y se une
     latest_.reset();
     listed_ = hasIsolated_ = false;
-    files_.clear();
+    files_ = {};
     index_ = 0;
+}
+
+void FolderModel::open(const std::wstring& filePath, HWND notify, UINT message) {
+    close();
 
     wchar_t full[MAX_PATH * 8];
     const DWORD length = GetFullPathNameW(filePath.c_str(), DWORD(std::size(full)), full, nullptr);

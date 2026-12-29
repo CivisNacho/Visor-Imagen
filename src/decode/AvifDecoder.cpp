@@ -1,13 +1,13 @@
 #include "decode/AvifDecoder.h"
 
 #include "decode/ColorManager.h"
+#include "decode/Parallel.h"
 
 #include <avif/avif.h>
 
 #include <algorithm>
 #include <cstring>
 #include <new>
-#include <thread>
 #include <vector>
 
 namespace {
@@ -54,7 +54,7 @@ bool AvifDecoder::Probe(std::span<const uint8_t> bytes) {
 AvifDecoder::AvifDecoder(std::span<const uint8_t> bytes) : bytes_(bytes), decoder_(avifDecoderCreate()) {
     if (!decoder_)
         throw std::bad_alloc();
-    decoder_->maxThreads = int(std::max(1u, std::thread::hardware_concurrency()));
+    decoder_->maxThreads = int(AvailableProcessors());
     decoder_->strictFlags = AVIF_STRICT_DISABLED;  // tolerante, como los navegadores
 }
 
@@ -163,18 +163,21 @@ bool AvifDecoder::write(const DecodeTarget& target) {
     std::vector<uint8_t> pixels(size_t(stride) * image->height);
     rgb.pixels = pixels.data();
     rgb.rowBytes = stride;
+    rgb.maxThreads = decoder_->maxThreads;
     if (avifImageYUVToRGB(image, &rgb) != AVIF_RESULT_OK)
         return false;
-    std::vector<uint8_t> row(stride);
-    for (uint32_t y = 0; y < image->height; ++y) {
-        const uint8_t* src = pixels.data() + size_t(y) * stride;
-        if (transform) {
-            transform->apply(src, stride, row.data(), stride, image->width, 1);
-            PremultiplyBgra(row.data(), image->width);
-            src = row.data();
+    ParallelRows(image->width, image->height, [&](uint32_t y0, uint32_t y1) {
+        std::vector<uint8_t> row(stride);
+        for (uint32_t y = y0; y < y1; ++y) {
+            const uint8_t* src = pixels.data() + size_t(y) * stride;
+            if (transform) {
+                transform->apply(src, stride, row.data(), stride, image->width, 1);
+                PremultiplyBgra(row.data(), image->width);
+                src = row.data();
+            }
+            std::memcpy(target.data + size_t(y) * target.pitch, src, stride);
         }
-        std::memcpy(target.data + size_t(y) * target.pitch, src, stride);
-    }
+    });
     return true;
 }
 

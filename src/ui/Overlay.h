@@ -81,6 +81,8 @@ public:
     bool helpVisible() const { return helpVisible_; }
     void setPinned(bool pinned) { pinned_ = pinned; }
     void showToast(std::wstring text, double now);
+    // Como recién creada (paneles cerrados, sin avisos ni resaltados), conservando textos y recursos ya preparados.
+    void reset();
 
     // Avanza las animaciones; true mientras haya que seguir dibujando fotogramas.
     bool update(const OverlayModel& model, double now);

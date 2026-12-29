@@ -2,6 +2,7 @@
 
 #include "app/Trace.h"
 
+#include <dwmapi.h>
 #include <dxgi1_4.h>
 #include <psapi.h>
 #include <shellapi.h>
@@ -28,6 +29,7 @@ namespace {
 constexpr UINT WM_APP_DECODED = WM_APP + 1;
 constexpr UINT WM_APP_FOLDER_CHANGED = WM_APP + 2;
 constexpr UINT WM_APP_NEXT_FRAME = WM_APP + 3;
+constexpr UINT WM_APP_LEAVE_BACKGROUND = WM_APP + 4;  // WM_APP + 5: App::kResidentExitMessage
 constexpr UINT_PTR kBenchTimer = 1;
 constexpr UINT_PTR kBurstTimer = 4;
 
@@ -37,12 +39,17 @@ double MsSince(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
-double MsSinceProcessStart() {
-    FILETIME creation, exit, kernel, user, now;
-    GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user);
+double MsSince(FILETIME start) {
+    FILETIME now;
     GetSystemTimePreciseAsFileTime(&now);
     const auto ticks = [](FILETIME f) { return (uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
-    return double(ticks(now) - ticks(creation)) / 10000.0;
+    return double(ticks(now) - ticks(start)) / 10000.0;
+}
+
+double MsSinceProcessStart() {
+    FILETIME creation, exit, kernel, user;
+    GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user);
+    return MsSince(creation);
 }
 
 std::wstring FileName(const std::wstring& path) {
@@ -169,6 +176,8 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == L"--bench")
             bench_ = true;
+        else if (args[i] == L"--resident")
+            resident_ = true;  // con --bench, informa de cada imagen que recibe y vuelve a ocultarse
         else if (args[i] == L"--burst" && i + 1 < args.size())
             burstLeft_ = std::wcstol(args[++i].c_str(), nullptr, 10);  // --bench: N pasos (negativo: hacia atrás) y espera a la completa
         else if (args[i] == L"--gpu" && i + 1 < args.size())
@@ -263,8 +272,11 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
             ProbeImageSize(file, imageW, imageH);
         placeWindow(imageW, imageH);
     }
-    // Visible ya, con Mica y los botones de sistema; el contenido llega con el dispositivo.
-    ShowWindow(window_.hwnd(), bench_ ? SW_SHOWNOACTIVATE : showCommand);
+    // Visible ya, con Mica y los botones de sistema; el contenido llega con el dispositivo. El residente empieza
+    // oculto; aun así se llama a ShowWindow, porque la primera vez Windows puede sustituir el modo pedido por el
+    // que indicó quien lanzó el proceso.
+    const bool startHidden = resident_ && file.empty();
+    ShowWindow(window_.hwnd(), startHidden ? SW_HIDE : bench_ ? SW_SHOWNOACTIVATE : showCommand);
     mark("shown");
     VISOR_TRACE_MARK("WindowShown");
 
@@ -282,10 +294,14 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
     // caminos de dibujo, y se deja a medias en cuanto llega: precalentar no debe retrasarla.
     if (scheduler_->hasResults())
         onDecoded();
-    if (!displayed_ && message_.empty())
+    if (startHidden || (!displayed_ && message_.empty()))
         renderer_->warmUp(background(), [this] { return scheduler_->hasResults(); });
     render();
     mark("first_frame");
+    if (startHidden)
+        enterBackground();
+    if (resident_)
+        MarkResident(window_.hwnd(), true);  // desde aquí acepta imágenes
     if (!dumpPath_.empty() && currentPath_.empty()) {  // --dump sin archivo: el estado vacío
         prepareOverlay(Now());
         return renderer_->renderToFile(makeScene(Now()), dumpPath_) ? 0 : 1;
@@ -453,6 +469,103 @@ void App::onDeviceLost() {
     showCurrent();
 }
 
+// El residente se oculta: como recién arrancado, pero con la ventana, el dispositivo y los shaders ya creados.
+void App::enterBackground() {
+    VISOR_TRACE_SCOPE("EnterBackground");
+    const HWND hwnd = window_.hwnd();
+    ShowWindow(hwnd, SW_HIDE);
+    background_ = true;
+
+    KillTimer(hwnd, kIdleCacheTimer);
+    KillTimer(hwnd, kChromeTimer);
+    scheduler_->setJobs({});
+    folder_.close();
+    currentPath_.clear();
+    displayed_.reset();
+    displayedPath_.clear();
+    displayedIsPreview_ = false;
+    fadeFrom_.reset();
+    viewPath_.clear();
+    syncAnimation();
+    errors_.clear();
+    noPreview_.clear();
+    tooBigToPrefetch_.clear();
+    stamps_.clear();
+    prefetch_.clear();
+    message_.clear();
+    infoPath_.clear();
+    info_ = {};
+    overlay_.reset();
+    windowAnim_.active = false;
+    direction_ = 1;
+    pendingSteps_ = 0;
+    deviceResets_ = 0;  // un residente dura semanas: el tope es por uso, no acumulado
+    navigationHeld_ = trackingMouse_ = dirty_ = overlayAnimating_ = false;
+    updateTitle();
+
+    if (!bench_) {
+        // Tamaño normal e inicial para la próxima imagen. Restaurar una ventana maximizada o en pantalla completa
+        // la muestra: mientras tanto, DWM no la dibuja.
+        const auto cloak = [&](BOOL on) { DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &on, sizeof(on)); };
+        if (window_.isFullscreen() || IsZoomed(hwnd) || IsIconic(hwnd)) {
+            cloak(TRUE);
+            if (window_.isFullscreen())
+                window_.toggleFullscreen();
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if (IsZoomed(hwnd))
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            ShowWindow(hwnd, SW_HIDE);
+            cloak(FALSE);
+        }
+        const int dpi = int(GetDpiForWindow(hwnd));
+        SetWindowPos(hwnd, nullptr, 0, 0, MulDiv(Window::kDefaultWidth, dpi, 96), MulDiv(Window::kDefaultHeight, dpi, 96),
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    bool ok = false;
+    try {
+        ok = renderer_->clear(background());
+    } catch (...) {
+    }
+    if (!ok)
+        onDeviceLost();
+    trimBackground();
+    SetBackgroundPriority(true);
+}
+
+// Todo lo que retiene memoria sin acortar la próxima apertura. Se repite cuando acaba la última decodificación
+// que estaba en marcha al ocultarse.
+void App::trimBackground() {
+    HostPool::Instance().releaseIdle();
+    cache_->clear();
+    releaseMemory(true);
+}
+
+void App::leaveBackground() {
+    VISOR_TRACE_SCOPE("LeaveBackground");
+    SetBackgroundPriority(false);
+    // El controlador gráfico pudo actualizarse o reiniciarse mientras estaba oculto.
+    if (FAILED(gpu_->d3d()->GetDeviceRemovedReason()))
+        onDeviceLost();
+    const HWND hwnd = window_.hwnd();
+    const std::wstring& file = request_.path;
+    const int show = request_.showCommand;
+    if (!bench_ && (show == SW_SHOWNORMAL || show == SW_SHOWDEFAULT)) {
+        float imageW = 0, imageH = 0;
+        if (!file.empty())
+            ProbeImageSize(file, imageW, imageH);
+        placeWindow(imageW, imageH);
+    }
+    if (file.empty()) {
+        message_ = i18n::Text(i18n::S::Hint);
+        invalidate();
+    } else {
+        openFile(file);  // empieza a decodificarse mientras se muestra la ventana
+    }
+    ShowWindow(hwnd, bench_ ? SW_SHOWNOACTIVATE : show);
+    if (!bench_ && !IsIconic(hwnd))
+        SetForegroundWindow(hwnd);
+}
+
 void App::openFile(const std::wstring& path) {
     VISOR_TRACE_SCOPE("OpenFile");
     imageChosen();
@@ -529,7 +642,11 @@ void App::navigateTo(size_t index) {
     showCurrent();
 }
 
+// Oculto en segundo plano no se dibuja, así que nada avanzaría: una animación a medias al ocultarse (el fundido de la
+// interfaz, un zoom) mantendría el bucle de mensajes girando sin fin.
 bool App::animating() const {
+    if (background_)
+        return false;
     return view_.animating() || (renderer_ && renderer_->tilesPending()) || overlayAnimating_ || fadeFrom_ ||
            windowAnim_.active;
 }
@@ -901,6 +1018,12 @@ void App::scheduleJobs() {
 }
 
 void App::onDecoded() {
+    if (background_) {  // lo que quedaba en marcha al ocultarse
+        scheduler_->takeResults();
+        if (scheduler_->idle())
+            trimBackground();
+        return;
+    }
     scheduleRelease();
     auto results = scheduler_->takeResults();
     if (results.empty())
@@ -1012,6 +1135,8 @@ void App::showFolderCurrent() {
 // y ninguno retiene la cola esperando al compositor. Dentro de un bucle modal (arrastrar el borde, un menú, un
 // diálogo) el bucle propio no corre, y en las pruebas se mide el dibujo: ahí se dibuja ya.
 void App::invalidate() {
+    if (background_)
+        return;
     if (bench_ || modal_ || dialogs_ > 0)
         render();
     else
@@ -1020,6 +1145,8 @@ void App::invalidate() {
 
 void App::render() {
     dirty_ = false;
+    if (background_)
+        return;
     // El fundido caducado se suelta aquí, y este fotograma ya sale limpio: el bucle de mensajes sigue
     // dibujando mientras haya fadeFrom_, así que el último fotograma nunca queda a medio fundir.
     const double now = Now();
@@ -1362,6 +1489,18 @@ void App::benchStep() {
     // Fases extra de --progressive: 5 subiendo tiles por el bucle principal, 6 completado.
     if (!bench_ || benchPhase_ == 2 || benchPhase_ == 3 || benchPhase_ == 5 || benchPhase_ == 8)
         return;
+    if (resident_) {
+        // Residente: de la creación del proceso que abre la imagen, y de recibirla, a la imagen en pantalla.
+        if (background_ || (!displaySettled() && !errors_.contains(currentPath_)))
+            return;
+        WriteOutput(std::format("resident ok={} launch_to_full_ms={:.2f} open_to_full_ms={:.2f} (wait={:.2f} draw={:.2f} "
+                                "present={:.2f}) {}\n",
+                                displaySettled() ? 1 : 0, MsSince(request_.launched), MsSince(openStart_),
+                                renderer_->lastWaitMs, renderer_->lastDrawMs, renderer_->lastPresentMs, benchDetail_));
+        benchDetail_.clear();
+        PostMessageW(window_.hwnd(), WM_CLOSE, 0, 0);
+        return;
+    }
     const auto finish = [&](double nextMs) {
         benchPhase_ = 2;
         exitCode_ = benchFullMs_ >= 0 ? 0 : 1;
@@ -1818,6 +1957,37 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_NEXT_FRAME:
         onAnimationTick();
         return 0;
+
+    case WM_COPYDATA:
+        // Otro Visor pasa una imagen. Se acepta solo estando oculto, y se responde ya: el trabajo va después, para
+        // que ese proceso termine cuanto antes.
+        if (background_) {
+            if (auto request = ParseResidentRequest(reinterpret_cast<const COPYDATASTRUCT*>(lp))) {
+                request_ = std::move(*request);
+                background_ = false;
+                PostMessageW(hwnd, WM_APP_LEAVE_BACKGROUND, 0, 0);
+                return TRUE;
+            }
+        }
+        return FALSE;
+
+    case WM_APP_LEAVE_BACKGROUND:
+        leaveBackground();
+        return 0;
+
+    case kResidentExitMessage:
+        resident_ = false;
+        MarkResident(hwnd, false);
+        if (background_)
+            DestroyWindow(hwnd);
+        return 0;
+
+    case WM_CLOSE:
+        if (resident_) {
+            enterBackground();
+            return 0;
+        }
+        break;
 
     case WM_DESTROY:
         scheduler_.reset();

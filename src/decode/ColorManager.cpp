@@ -1,5 +1,7 @@
 #include "decode/ColorManager.h"
 
+#include "decode/Parallel.h"
+
 #include <DirectXPackedVector.h>
 #include <lcms2.h>
 #if defined(_M_X64) || defined(_M_IX86)
@@ -10,7 +12,6 @@
 #include <array>
 #include <cmath>
 #include <cstring>
-#include <thread>
 #include <vector>
 
 namespace {
@@ -160,11 +161,7 @@ void ColorTransform::apply(const uint8_t* src, uint32_t srcStride, uint8_t* dst,
                            uint32_t width, uint32_t height) const {
     // lcms tarda ~15 ns por píxel en un hilo: en una foto grande, más que decodificarla. Por franjas en
     // paralelo (la transformación no tiene caché y admite varios hilos a la vez).
-    constexpr uint64_t kPixelsPerThread = 256 * 1024;
-    const uint32_t count = uint32_t(std::clamp<uint64_t>(uint64_t(width) * height / kPixelsPerThread, 1,
-                                                         std::max(1u, std::thread::hardware_concurrency())));
-    const auto band = [&](uint32_t k) {
-        const uint32_t y0 = uint32_t(uint64_t(height) * k / count), y1 = uint32_t(uint64_t(height) * (k + 1) / count);
+    ParallelRows(width, height, [&](uint32_t y0, uint32_t y1) {
         if (!shaper_) {
             cmsDoTransformLineStride(handle_, src + size_t(y0) * srcStride, dst + size_t(y0) * dstStride, width,
                                      y1 - y0, srcStride, dstStride, 0, 0);
@@ -172,11 +169,7 @@ void ColorTransform::apply(const uint8_t* src, uint32_t srcStride, uint8_t* dst,
         }
         for (uint32_t y = y0; y < y1; ++y)
             applyShaper(src + size_t(y) * srcStride, dst + size_t(y) * dstStride, width);
-    };
-    std::vector<std::jthread> threads;
-    for (uint32_t k = 1; k < count; ++k)
-        threads.emplace_back(band, k);
-    band(0);
+    });
 }
 
 void ColorTransform::applyShaper(const uint8_t* src, uint8_t* dst, uint32_t width) const {

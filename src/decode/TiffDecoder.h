@@ -2,10 +2,12 @@
 
 #include "decode/Decoder.h"
 
+#include <atomic>
 #include <cstring>
 #include <vector>
 
 struct tiff;
+class ColorTransform;
 
 // libtiff, como respaldo de WIC para las variantes que este no abre (YCbCr sin comprimir, 2–7 bits,
 // CIELAB...). Solo en el proceso aislado VisorDecode.exe. Primera página, por TIFFRGBAImage.
@@ -27,6 +29,9 @@ public:
     uint64_t position_ = 0;
 
 private:
+    bool decodeBands(const DecodeTarget& target, const ColorTransform* transform, uint32_t bandRows,
+                     std::atomic<uint32_t>& next, const std::atomic<bool>& failed, const std::stop_token& stop);
+
     tiff* tif_ = nullptr;
     uint32_t width_ = 0, height_ = 0;
     uint16_t orientation_ = 1;

@@ -1,5 +1,6 @@
 #include "render/GpuImage.h"
 
+#include "app/Trace.h"
 #include "render/YuvConverter.h"
 
 #include <wil/resource.h>
@@ -62,8 +63,8 @@ GpuImage::GpuImage(GpuDevice& gpu, const std::vector<StagingFrame>& frames, cons
         format_ = frames_.back().levels[0]->GetPixelFormat().format;
         bytes_ += uint64_t(staging.width) * staging.height * bytesPerPixel();
     }
-    if (frames_.size() == 1)  // las animaciones no llevan mips: ahorra memoria y tiempo de subida
-        buildMips(gpu, frames[0].width, frames[0].height);
+    if (frames_.size() == 1)  // las animaciones no llevan mips: ahorra memoria
+        planLevels(frames[0].width, frames[0].height);
 }
 
 GpuImage::GpuImage(GpuDevice& gpu, std::shared_ptr<TilePyramid> pyramid, const ImageInfo& info)
@@ -77,15 +78,40 @@ GpuImage::GpuImage(GpuDevice& gpu, std::shared_ptr<TilePyramid> pyramid, const I
     THROW_IF_FAILED(gpu.dc()->CreateBitmap(D2D1::SizeU(overview.width, overview.height), overview.pixels,
                                            UINT32(overview.pitch), &props, bitmap.put()));
     frames_.push_back({{std::move(bitmap)}, 0});
-    buildMips(gpu, overview.width, overview.height);
+    planLevels(overview.width, overview.height);
     // La pirámide en RAM y el máximo de tiles en VRAM cuentan para el presupuesto de la caché.
     bytes_ += uint64_t(overview.width) * overview.height * 4 + pyramid_->bytes() + uint64_t(kMaxTiles) * kTileBytes;
 }
 
-void GpuImage::buildMips(GpuDevice& gpu, uint32_t width, uint32_t height) {
+// Los niveles se crean al ir a dibujarlos (prepare); aquí solo se cuentan. Su memoria se suma entera desde el
+// principio: la caché descuenta al soltar la imagen lo mismo que sumó al guardarla.
+void GpuImage::planLevels(uint32_t width, uint32_t height) {
+    levelCount_ = 1;
+    while (levelCount_ < 16 && std::max(width, height) / 2 >= 32) {
+        width = std::max(1u, width / 2);
+        height = std::max(1u, height / 2);
+        bytes_ += uint64_t(width) * height * bytesPerPixel();
+        ++levelCount_;
+    }
+}
+
+size_t GpuImage::levelIndex(float scale) const {
+    scale /= pixelRatio_;
+    size_t level = 0;
+    while (level + 1 < levelCount_ && scale * float(1u << (level + 1)) <= 1.0f)
+        ++level;
+    return level;
+}
+
+void GpuImage::prepare(GpuDevice& gpu, float scale) const {
+    auto& levels = frames_[0].levels;
+    const size_t needed = levelIndex(scale) + 1;
+    if (levels.size() >= needed)
+        return;
+    VISOR_TRACE_SCOPE("BuildMips", TraceLoggingUInt32(uint32_t(levels.size()), "from"),
+                      TraceLoggingUInt32(uint32_t(needed), "to"));
     // Cada nivel es el anterior reducido a la mitad en GPU (bilineal al 50 % = promedio de 2×2),
     // hasta que el lado mayor baja de 32 px. Sin cadena de mips intermedia ni copias extra.
-    auto& levels = frames_[0].levels;
     auto* dc = gpu.dc();
     const auto levelProps = D2D1::BitmapProperties1(
         D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(format_, D2D1_ALPHA_MODE_PREMULTIPLIED));
@@ -95,28 +121,25 @@ void GpuImage::buildMips(GpuDevice& gpu, uint32_t width, uint32_t height) {
         dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
         dc->SetTarget(nullptr);
     });
-    while (levels.size() < 16 && std::max(width, height) / 2 >= 32) {
-        width = std::max(1u, width / 2);
-        height = std::max(1u, height / 2);
+    while (levels.size() < needed) {
+        const auto size = levels.back()->GetPixelSize();
+        const uint32_t width = std::max(1u, size.width / 2), height = std::max(1u, size.height / 2);
         wil::com_ptr<ID2D1Bitmap1> level;
-        THROW_IF_FAILED(dc->CreateBitmap(D2D1::SizeU(width, height), nullptr, 0, &levelProps, level.put()));
+        if (FAILED(dc->CreateBitmap(D2D1::SizeU(width, height), nullptr, 0, &levelProps, level.put())))
+            return;  // sin memoria de vídeo: se dibuja con el último nivel que haya
         const auto dest = D2D1::RectF(0.0f, 0.0f, float(width), float(height));
         dc->SetTarget(level.get());
         dc->BeginDraw();
         dc->DrawBitmap(levels.back().get(), &dest, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
-        THROW_IF_FAILED(dc->EndDraw());
+        if (FAILED(dc->EndDraw()))
+            return;
         levels.push_back(std::move(level));
-        bytes_ += uint64_t(width) * height * bytesPerPixel();
     }
 }
 
 ID2D1Bitmap1* GpuImage::levelFor(float scale, size_t frame) const {
     const auto& levels = frames_[frame].levels;
-    scale /= pixelRatio_;
-    size_t level = 0;
-    while (level + 1 < levels.size() && scale * float(1u << (level + 1)) <= 1.0f)
-        ++level;
-    return levels[level].get();
+    return levels[std::min(levelIndex(scale), levels.size() - 1)].get();
 }
 
 // Copia un tile del nivel con kTileBorder píxeles de los vecinos alrededor (repitiendo el borde

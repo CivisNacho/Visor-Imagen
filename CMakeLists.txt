@@ -76,6 +76,7 @@ add_executable(Visor WIN32
   src/app/Trace.cpp
   src/app/Window.cpp
   src/app/Registration.cpp
+  src/app/Resident.cpp
   src/app/Visor.manifest
   src/app/Visor.rc
   src/i18n/Strings.cpp
@@ -98,6 +99,8 @@ add_executable(Visor WIN32
   src/decode/Exif.cpp
   src/decode/GifDecoder.cpp
   src/decode/JpegDecoder.cpp
+  src/decode/JpegSplit.cpp
+  src/decode/Parallel.cpp
   src/decode/PngDecoder.cpp
   src/decode/WebpDecoder.cpp
   src/decode/WicDecoder.cpp
@@ -146,6 +149,7 @@ set(DECODE_HOST_SOURCES
   src/decode/HeifDecoder.cpp
   src/decode/TiffDecoder.cpp
   src/decode/ColorManager.cpp
+  src/decode/Parallel.cpp
   src/decode/SafeDecode.cpp
   src/pipeline/MappedFile.cpp
 )
@@ -172,6 +176,46 @@ if(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
     COMMAND_EXPAND_LISTS)
 endif()
 
+# Instalador (packaging/make-setup.ps1): VisorSetup.exe lleva dentro Visor, sus DLL y VisorUninstall.exe, comprimidos con
+# makecab, que viene con Windows. Con el runtime estático y solo DLL del sistema: se ejecuta antes de instalar nada.
+set(VISOR_VERSION "1.1.0")
+string(REPLACE "." "," VISOR_VERSION_COMMAS "${VISOR_VERSION}")
+set(SETUP_DIR "${CMAKE_CURRENT_BINARY_DIR}/setup")
+add_executable(VisorUninstall WIN32 EXCLUDE_FROM_ALL
+  src/setup/Setup.cpp src/setup/Setup.rc src/setup/Setup.manifest src/i18n/Strings.cpp)
+add_executable(VisorSetup WIN32 EXCLUDE_FROM_ALL
+  src/setup/Setup.cpp src/setup/Setup.rc src/setup/Setup.manifest src/i18n/Strings.cpp
+  src/setup/Payload.rc "${SETUP_DIR}/payload.cab")
+foreach(_target IN ITEMS VisorUninstall VisorSetup)
+  visor_defaults(${_target})
+  target_compile_definitions(${_target} PRIVATE VISOR_VERSION="${VISOR_VERSION}" VISOR_VERSION_COMMAS=${VISOR_VERSION_COMMAS})
+  target_link_libraries(${_target} PRIVATE WIL::WIL comctl32 setupapi shell32 ole32 advapi32)
+  target_link_options(${_target} PRIVATE /DEPENDENTLOADFLAG:0x800)
+  set_property(TARGET ${_target} PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endforeach()
+target_include_directories(VisorSetup PRIVATE "${SETUP_DIR}")
+set_source_files_properties(src/setup/Payload.rc PROPERTIES OBJECT_DEPENDS "${SETUP_DIR}/payload.cab")
+
+set(_setup_files "$<TARGET_FILE:Visor>" "$<TARGET_FILE:VisorDecode>" "$<TARGET_FILE:VisorUninstall>"
+  "$<TARGET_FILE_DIR:Visor>/heif.dll" "$<TARGET_FILE_DIR:Visor>/libde265.dll"
+  ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS} "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.txt")
+list(JOIN _setup_files "\"\n\"" _setup_lines)
+file(GENERATE OUTPUT "${SETUP_DIR}/payload-$<CONFIG>.ddf" CONTENT ".Set DiskDirectory1=\"${SETUP_DIR}\"
+.Set CabinetNameTemplate=payload.cab
+.Set InfFileName=nul
+.Set RptFileName=nul
+.Set MaxDiskSize=0
+.Set Cabinet=on
+.Set Compress=on
+.Set CompressionType=LZX
+.Set CompressionMemory=21
+\"${_setup_lines}\"
+")
+add_custom_command(OUTPUT "${SETUP_DIR}/payload.cab"
+  COMMAND "$ENV{SystemRoot}/System32/makecab.exe" /V1 /F "${SETUP_DIR}/payload-$<CONFIG>.ddf"
+  DEPENDS Visor VisorDecode VisorUninstall THIRD_PARTY_NOTICES.txt
+  COMMENT "Comprimiendo los archivos del instalador")
+
 # Fuzzers (libFuzzer + AddressSanitizer de MSVC). Preset x64-fuzz, configuración Release.
 # Pruebas de humo (ctest --preset x64): cada imagen se dibuja fuera de pantalla con --dump, sin ventana
 # visible, y el proceso debe terminar bien. Los PNG quedan en build/<arch>/test-dumps para revisarlos.
@@ -191,7 +235,8 @@ endforeach()
 option(VISOR_FUZZ "Compilar los fuzzers" OFF)
 if(VISOR_FUZZ)
   foreach(_fuzz IN ITEMS psd exif)
-    add_executable(fuzz_${_fuzz} fuzz/fuzz_${_fuzz}.cpp src/decode/PsdDecoder.cpp src/decode/ColorManager.cpp src/decode/Exif.cpp)
+    add_executable(fuzz_${_fuzz} fuzz/fuzz_${_fuzz}.cpp src/decode/PsdDecoder.cpp src/decode/ColorManager.cpp src/decode/Parallel.cpp
+                   src/decode/Exif.cpp)
     visor_defaults(fuzz_${_fuzz})
     target_compile_options(fuzz_${_fuzz} PRIVATE /fsanitize=address /fsanitize=fuzzer /Zi)
     target_link_options(fuzz_${_fuzz} PRIVATE /DEBUG /INCREMENTAL:NO)
