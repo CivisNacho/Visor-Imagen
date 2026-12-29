@@ -10,6 +10,16 @@
 // Procesadores que puede usar este proceso, contando su afinidad: por encima, más trozos no aceleran nada.
 uint32_t AvailableProcessors();
 
+// Mientras vive, lo que haga este hilo no se reparte (AvailableProcessors() es 1). Para el trabajo que nadie espera:
+// repartido ocuparía todos los procesadores y retrasaría el dibujo.
+class UndividedScope {
+public:
+    UndividedScope();
+    ~UndividedScope();
+    UndividedScope(const UndividedScope&) = delete;
+    UndividedScope& operator=(const UndividedScope&) = delete;
+};
+
 // Llama a work(k) para cada k de [0, count) y vuelve cuando han acabado todos. El hilo que llama también trabaja:
 // si no hay otro libre, los hace él todos. Si alguno lanza una excepción, se relanza aquí la primera.
 void ParallelFor(uint32_t count, const std::function<void(uint32_t)>& work);

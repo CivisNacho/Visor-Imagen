@@ -1,6 +1,7 @@
 #include "pipeline/DecodeScheduler.h"
 
 #include "app/Trace.h"
+#include "decode/Parallel.h"
 #include "i18n/Strings.h"
 #include "pipeline/MappedFile.h"
 
@@ -360,7 +361,13 @@ void DecodeScheduler::workerLoop(std::stop_token stop) {
         const std::stop_token jobStop = running->stop.get_token();
 
         lock.unlock();
-        DecodeOutput out = Run(gpu_, job, hdrOutput_, jobStop);
+        DecodeOutput out = [&] {
+            // Las precargas no se reparten entre hilos: al pasar imágenes deprisa quitaban procesador al dibujo.
+            std::optional<UndividedScope> undivided;
+            if (job.prefetch)
+                undivided.emplace();
+            return Run(gpu_, job, hdrOutput_, jobStop);
+        }();
         lock.lock();
 
         running_.erase(running);

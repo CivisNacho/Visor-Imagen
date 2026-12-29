@@ -9,6 +9,8 @@
 
 namespace {
 
+thread_local int undivided = 0;
+
 struct Batch {
     const std::function<void(uint32_t)>& work;
     uint32_t count;
@@ -30,7 +32,12 @@ struct Batch {
 
 }  // namespace
 
+UndividedScope::UndividedScope() { ++undivided; }
+UndividedScope::~UndividedScope() { --undivided; }
+
 uint32_t AvailableProcessors() {
+    if (undivided)
+        return 1;
     // Con afinidad restringida cuenta la del proceso; si no, todos los del equipo, también con más de 64.
     DWORD_PTR process = 0, system = 0;
     if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) && process && process != system)

@@ -1065,6 +1065,11 @@ void App::onDecoded() {
                 errors_[out.path] = i18n::Text(i18n::S::UploadFailed);
         }
     }
+    if (gpu_) {
+        // Las copias a la GPU empiezan ya: si no, se acumulan y las paga el próximo fotograma.
+        auto guard = gpu_->lock();
+        gpu_->context()->Flush();
+    }
     showCurrent();
 }
 
