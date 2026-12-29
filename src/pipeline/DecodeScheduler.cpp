@@ -186,7 +186,7 @@ DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, con
     const auto start = Clock::now();
     try {
         MappedFile file;
-        auto decoder = file.open(job.path) ? CreateDecoder(file.bytes(), file.handle()) : nullptr;
+        auto decoder = file.open(job.path) ? CreateDecoder(file.bytes(), file.handle(), stop) : nullptr;
         if (!file.bytes().data()) {
             out.error = i18n::Text(i18n::S::OpenFailed);
         } else if (!decoder) {

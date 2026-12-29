@@ -17,6 +17,7 @@ public:
 
     std::shared_ptr<GpuImage> full(const std::wstring& path);
     std::shared_ptr<GpuImage> preview(const std::wstring& path);
+    bool contains(const std::wstring& path) const { return entries_.contains(path); }
     // Una imagen completa sustituye a su vista previa.
     void put(const std::wstring& path, bool isPreview, std::shared_ptr<GpuImage> image);
     void setProtected(std::vector<std::wstring> paths);

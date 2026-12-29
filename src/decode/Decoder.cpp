@@ -31,7 +31,7 @@ bool IsHeif(std::span<const uint8_t> b) {
 
 }  // namespace
 
-std::unique_ptr<IDecoder> CreateDecoder(std::span<const uint8_t> bytes, HANDLE file) {
+std::unique_ptr<IDecoder> CreateDecoder(std::span<const uint8_t> bytes, HANDLE file, const std::stop_token& stop) {
     if (JpegDecoder::Probe(bytes))
         return std::make_unique<JpegDecoder>(bytes);
     if (PngDecoder::Probe(bytes))
@@ -47,13 +47,13 @@ std::unique_ptr<IDecoder> CreateDecoder(std::span<const uint8_t> bytes, HANDLE f
     // Formatos de mayor riesgo (parser propio, libheif): en el proceso aislado VisorDecode.exe.
     const bool psd = bytes.size() >= 4 && std::memcmp(bytes.data(), "8BPS", 4) == 0;
     if (psd || IsHeif(bytes))
-        return std::make_unique<IsolatedDecoder>(file, psd);
+        return file ? std::make_unique<IsolatedDecoder>(file, psd, stop) : nullptr;
     // Respaldo universal: TIFF, BMP, ICO, JPEG XR, DDS y los códecs instalados en el sistema.
     if (auto wic = WicDecoder::Create(bytes))
         return wic;
     // Variantes de TIFF que WIC no abre (YCbCr sin comprimir, CIELAB, 2–7 bits...): libtiff, aislado.
     if (TiffDecoder::Probe(bytes))
-        return std::make_unique<IsolatedDecoder>(file, false);
+        return file ? std::make_unique<IsolatedDecoder>(file, false, stop) : nullptr;
     return nullptr;
 }
 

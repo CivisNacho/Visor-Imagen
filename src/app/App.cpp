@@ -27,8 +27,8 @@ namespace {
 
 constexpr UINT WM_APP_DECODED = WM_APP + 1;
 constexpr UINT WM_APP_FOLDER_CHANGED = WM_APP + 2;
+constexpr UINT WM_APP_NEXT_FRAME = WM_APP + 3;
 constexpr UINT_PTR kBenchTimer = 1;
-constexpr UINT_PTR kAnimationTimer = 2;
 constexpr UINT_PTR kBurstTimer = 4;
 
 using Clock = std::chrono::steady_clock;
@@ -460,27 +460,20 @@ void App::openFile(const std::wstring& path) {
     errors_.clear();
     noPreview_.clear();
     tooBigToPrefetch_.clear();
+    pendingSteps_ = 0;
+    // La imagen se empieza a decodificar ya; la carpeta la lista otro hilo y llega con WM_APP_FOLDER_CHANGED.
     folder_.open(path, window_.hwnd(), WM_APP_FOLDER_CHANGED);
     if (folder_.empty())
         return;
     currentPath_ = folder_.current();
     showCurrent();
-    prewarmIsolation();
 }
 
 // Si en la carpeta hay formatos que se decodifican en el proceso aislado, se lanza uno ya:
 // así la primera de esas imágenes no paga el arranque del proceso.
 void App::prewarmIsolation() {
-    for (size_t i = 0; i < folder_.size(); ++i) {
-        const std::wstring& path = folder_.at(i);
-        const size_t dot = path.find_last_of(L'.');
-        std::wstring ext = dot == std::wstring::npos ? L"" : path.substr(dot + 1);
-        std::ranges::transform(ext, ext.begin(), [](wchar_t c) { return wchar_t(std::towlower(c)); });
-        if (ext == L"psd" || ext == L"psb" || ext == L"heic" || ext == L"heif" || ext == L"hif") {
-            HostPool::Instance().prewarm();
-            return;
-        }
-    }
+    if (folder_.hasIsolated())
+        HostPool::Instance().prewarm();
 }
 
 void App::openDialog() {
@@ -507,8 +500,23 @@ void App::navigate(int delta) {
     if (folder_.empty())
         return;
     direction_ = delta < 0 ? -1 : 1;
+    if (!folder_.listed()) {
+        pendingSteps_ += delta;  // se da el paso en cuanto se conozca la carpeta
+        return;
+    }
     const auto last = ptrdiff_t(folder_.size()) - 1;
     navigateTo(size_t(std::clamp(ptrdiff_t(folder_.index()) + delta, ptrdiff_t(0), last)));
+}
+
+// Inicio y Fin.
+void App::navigateToEnd(bool last) {
+    if (folder_.empty())
+        return;
+    direction_ = last ? -1 : 1;
+    if (!folder_.listed())
+        pendingSteps_ = last ? PTRDIFF_MAX / 2 : -(PTRDIFF_MAX / 2);
+    else
+        navigateTo(last ? folder_.size() - 1 : 0);
 }
 
 void App::navigateTo(size_t index) {
@@ -607,8 +615,10 @@ void App::showCurrent() {
     }
     // Si aún no hay nada de la imagen pedida se mantiene la anterior: sin parpadeos al navegar rápido.
 
-    if (displayed_.get() != previous)
+    if (displayed_.get() != previous) {
+        frameDue_.reset();  // otra imagen: su primer fotograma empieza ahora
         syncAnimation();
+    }
     scheduleJobs();
     updateTitle();
     invalidate();
@@ -785,7 +795,7 @@ static bool ProbeImageSize(const std::wstring& path, float& width, float& height
         return false;
     try {
         MappedFile file;
-        auto decoder = file.open(path) ? CreateDecoder(file.bytes(), file.handle()) : nullptr;
+        auto decoder = file.open(path) ? CreateDecoder(file.bytes(), nullptr) : nullptr;
         ImageInfo info;
         if (!decoder || !SafeReadInfo(*decoder, info) || !info.width || !info.height)
             return false;
@@ -898,6 +908,7 @@ void App::onDecoded() {
     for (auto& out : results) {
         if (out.info.hdr && out.hdrMode != display_.hdr)
             continue;  // decodificada para la otra pantalla: se vuelve a pedir
+        stamps_[out.path] = StampOf(out.path);
         if (out.kind == DecodeKind::Preview && (out.skipped || !out.error.empty())) {
             // Un fallo de la vista previa no importa: la decodificación completa decide.
             noPreview_.insert(out.path);
@@ -920,8 +931,6 @@ void App::onDecoded() {
             cache_->put(out.path, out.kind == DecodeKind::Preview,
                         out.tiled ? std::make_shared<GpuImage>(*gpu_, std::move(out.tiled), out.info)
                                   : std::make_shared<GpuImage>(*gpu_, out.frames, out.info));
-            if (out.kind == DecodeKind::Full)
-                stamps_[out.path] = StampOf(out.path);
             if (benchPhase_ == 9 && out.path == currentPath_)
                 benchDetail_ += std::format("{}: decode={:.0f} at={:.0f}; ", out.kind == DecodeKind::Preview ? "preview" : "full", out.ms, MsSince(burstStart_));
             if (bench_ && out.path == currentPath_ && benchPhase_ == 0)
@@ -936,24 +945,56 @@ void App::onDecoded() {
     showCurrent();
 }
 
+// Primera lista de la carpeta: la imagen abierta ya está en marcha; faltan sus vecinas y los pasos ya pedidos.
+void App::onFolderListed() {
+    infoPath_.clear();  // «posición de total»
+    prewarmIsolation();
+    if (const ptrdiff_t steps = std::exchange(pendingSteps_, 0)) {
+        const auto last = ptrdiff_t(folder_.size()) - 1;
+        navigateTo(size_t(std::clamp(ptrdiff_t(folder_.index()) + steps, ptrdiff_t(0), last)));
+    }
+    scheduleJobs();
+    invalidate();
+    benchStep();
+}
+
 void App::onFolderChanged() {
-    folder_.rescan();
-    errors_.clear();
-    noPreview_.clear();
-    tooBigToPrefetch_.clear();
-    // Imágenes modificadas en disco desde que se decodificaron: fuera de la caché para recargarlas.
+    const bool first = !folder_.listed();
+    const size_t size = folder_.size(), index = folder_.index();
+    if (!folder_.update())
+        return;  // ya recogida con un aviso anterior
+    if (first && !folder_.empty() && folder_.current() == currentPath_)
+        return onFolderListed();
+    VISOR_TRACE_SCOPE("FolderChanged");
+    if (folder_.size() != size || folder_.index() != index)
+        infoPath_.clear();
+    // Imágenes modificadas en disco desde que se decodificaron (o que fallaron): se olvidan para recargarlas.
+    // De las que ya no están en la caché no hay nada que recargar, y no se consulta el disco.
     for (auto it = stamps_.begin(); it != stamps_.end();) {
-        if (StampOf(it->first) == it->second) {
+        const std::wstring& path = it->first;
+        const bool inUse = cache_->contains(path) || errors_.contains(path) || tooBigToPrefetch_.contains(path);
+        if (inUse && StampOf(path) == it->second) {
             ++it;
             continue;
         }
-        cache_->remove(it->first);
-        if (it->first == viewPath_)
-            viewPath_.clear();  // puede cambiar de tamaño: se reajusta la vista
-        if (it->first == infoPath_)
-            infoPath_.clear();
+        if (inUse) {
+            cache_->remove(path);
+            if (path == viewPath_)
+                viewPath_.clear();  // puede cambiar de tamaño: se reajusta la vista
+            if (path == infoPath_)
+                infoPath_.clear();
+        }
+        errors_.erase(path);
+        noPreview_.erase(path);
+        tooBigToPrefetch_.erase(path);
         it = stamps_.erase(it);
     }
+    showFolderCurrent();
+    prewarmIsolation();
+}
+
+// La imagen de la posición actual de la carpeta, que ha podido cambiar.
+void App::showFolderCurrent() {
     if (folder_.empty()) {
         currentPath_.clear();
         displayed_.reset();
@@ -964,7 +1005,6 @@ void App::onFolderChanged() {
     }
     currentPath_ = folder_.current();
     showCurrent();
-    prewarmIsolation();
 }
 
 // Pide un fotograma. No se dibuja aquí: el bucle de mensajes lo hace una sola vez cuando la cola se vacía, de modo
@@ -1050,7 +1090,7 @@ void App::buildInfo() {
     info_ = {};
     if (currentPath_.empty())
         return;
-    if (!folder_.empty())
+    if (folder_.listed())
         info_.position = i18n::Format(i18n::S::PositionOf, folder_.index() + 1, folder_.size());
     auto& rows = info_.file;
     if (displayed_ && displayedPath_ == currentPath_) {
@@ -1161,7 +1201,8 @@ void App::deleteCurrent() {
     imageChosen();  // la siguiente ocupa su lugar
     cache_->remove(path);
     stamps_.erase(path);
-    onFolderChanged();  // la siguiente ocupa su lugar
+    folder_.removeCurrent();
+    showFolderCurrent();
 }
 
 Scene App::makeScene(double now) const {
@@ -1198,10 +1239,35 @@ Scene App::makeScene(double now) const {
 
 // Programa el siguiente fotograma de la animación en pantalla (o detiene el temporizador).
 void App::syncAnimation() {
-    const HWND hwnd = window_.hwnd();
-    KillTimer(hwnd, kAnimationTimer);
-    if (displayed_ && displayed_->frameCount() > 1 && !IsIconic(hwnd))
-        SetTimer(hwnd, kAnimationTimer, displayed_->frameDelay(frame_ % displayed_->frameCount()), nullptr);
+    if (!displayed_ || displayed_->frameCount() < 2 || IsIconic(window_.hwnd())) {
+        frameDue_.reset();
+        if (frameTimer_)
+            frameTimer_->stop();
+        return;
+    }
+    if (frameDue_)
+        return;  // ya está en marcha: cambiar el tamaño de la ventana no la detiene
+    if (!frameTimer_)
+        frameTimer_.emplace(window_.hwnd(), WM_APP_NEXT_FRAME);
+    frameDue_ = Clock::now() + std::chrono::milliseconds(displayed_->frameDelay(frame_ % displayed_->frameCount()));
+    frameTimer_->start(*frameDue_);
+}
+
+// Cada fotograma cuenta desde la hora a la que tocaba el anterior, no desde que se dibujó: los retrasos no se
+// acumulan y, si la interfaz se detuvo un momento, se saltan los que ya han pasado.
+void App::onAnimationTick() {
+    if (!frameDue_ || !displayed_ || displayed_->frameCount() < 2)
+        return;
+    const auto now = Clock::now();
+    if (now >= *frameDue_) {
+        VISOR_TRACE_MARK("AnimationTick");
+        while (now >= *frameDue_) {
+            frame_ = (frame_ + 1) % displayed_->frameCount();
+            *frameDue_ += std::chrono::milliseconds(std::max(1u, displayed_->frameDelay(frame_)));
+        }
+        invalidate();
+    }
+    frameTimer_->start(*frameDue_);
 }
 
 D2D1_COLOR_F App::background() const {
@@ -1396,6 +1462,8 @@ void App::benchStep() {
         return finish(-1);
     }
     if (benchPhase_ == 1) {
+        if (!folder_.listed())
+            return;  // onFolderListed vuelve a llamar
         const size_t next = folder_.index() + 1;
         if (next >= folder_.size() || errors_.contains(folder_.at(next)) || tooBigToPrefetch_.contains(folder_.at(next)))
             return finish(-1);
@@ -1625,13 +1693,10 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             navigate(-1);
             break;
         case VK_HOME:
-            direction_ = 1;
-            navigateTo(0);
+            navigateToEnd(false);
             break;
         case VK_END:
-            direction_ = -1;
-            if (!folder_.empty())
-                navigateTo(folder_.size() - 1);
+            navigateToEnd(true);
             break;
         case 'O':
             if (ctrl)
@@ -1704,11 +1769,7 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_TIMER:
-        if (wp == kAnimationTimer && displayed_ && displayed_->frameCount() > 1) {
-            frame_ = (frame_ + 1) % displayed_->frameCount();
-            invalidate();
-            syncAnimation();
-        } else if (wp == kBenchTimer) {
+        if (wp == kBenchTimer) {
             KillTimer(hwnd, kBenchTimer);
             benchPhase_ = 4;
             benchStep();
@@ -1752,6 +1813,10 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_APP_FOLDER_CHANGED:
         onFolderChanged();
+        return 0;
+
+    case WM_APP_NEXT_FRAME:
+        onAnimationTick();
         return 0;
 
     case WM_DESTROY:

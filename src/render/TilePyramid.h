@@ -39,7 +39,7 @@ private:
 
     wil::unique_handle section_;
     uint8_t* view_ = nullptr;
-    std::vector<std::vector<uint8_t>> storage_;  // niveles 1..n
+    std::vector<std::unique_ptr<uint8_t[]>> storage_;  // niveles 1..n
     std::vector<Level> levels_;
     uint64_t bytes_ = 0;
 };

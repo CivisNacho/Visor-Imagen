@@ -2,18 +2,28 @@
 
 #include <windows.h>
 
+#include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 // Imágenes de una carpeta en orden natural (como el Explorador), con la posición actual.
-// Vigila la carpeta y avisa a la ventana con `message` cuando cambian sus archivos.
+// Un hilo lista la carpeta, la vigila y la vuelve a listar cuando cambia; con cada lista avisa a la ventana con
+// `message`, y esta la recoge con update(). Leer y ordenar miles de nombres nunca detiene la interfaz.
 class FolderModel {
 public:
+    // Vuelve enseguida, con solo el archivo abierto (o vacío si no existe): la carpeta llega con el primer aviso.
     void open(const std::wstring& filePath, HWND notify, UINT message);
-    // Vuelve a listar conservando el archivo actual; si se borró, se queda en la misma posición.
-    void rescan();
+    // Recoge la última lista, si hay una nueva, conservando el archivo actual; si se borró, se queda en la misma
+    // posición.
+    bool update();
+    // El archivo actual ya no existe: la siguiente ocupa su lugar sin esperar al aviso.
+    void removeCurrent();
 
+    bool listed() const { return listed_; }  // la carpeta ya se conoce entera
+    // Hay formatos que se decodifican en el proceso aislado.
+    bool hasIsolated() const { return hasIsolated_; }
     bool empty() const { return files_.empty(); }
     size_t size() const { return files_.size(); }
     size_t index() const { return index_; }
@@ -22,10 +32,19 @@ public:
     void moveTo(size_t index) { index_ = index; }
 
 private:
-    void scan(const std::wstring& keep);
+    struct Listing {
+        std::vector<std::wstring> files;  // rutas completas
+        bool hasIsolated = false;
+    };
+    void watch(const std::stop_token& stop, const std::wstring& directory, const std::wstring& opened, HWND notify,
+               UINT message);
 
-    std::wstring directory_;
-    std::vector<std::wstring> files_;  // rutas completas
+    std::vector<std::wstring> files_;
     size_t index_ = 0;
-    std::jthread watcher_;
+    bool listed_ = false;
+    bool hasIsolated_ = false;
+
+    std::mutex mutex_;
+    std::optional<Listing> latest_;  // última lista sin recoger
+    std::jthread watcher_;           // último: se une antes de destruir lo demás
 };

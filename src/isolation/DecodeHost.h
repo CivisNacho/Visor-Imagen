@@ -9,7 +9,9 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <stop_token>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // Un proceso VisorDecode.exe vivo y su canal (named pipe con E/S solapada).
@@ -21,19 +23,22 @@ public:
 
     // Duplica un handle en el hijo (0 = misma acceso). Devuelve su valor allí, o 0 si falla.
     uint64_t share(HANDLE handle, DWORD access) const;
-    // Petición y respuesta. false si el hijo muere, no responde a tiempo o se cancela:
-    // en ese caso el proceso queda terminado y no debe reutilizarse.
-    bool call(const HostRequest& request, HostReply& reply, DWORD timeoutMs, const std::stop_token* stop);
+    // Petición y respuesta. Espera a la vez a la respuesta, a la muerte del hijo y a la cancelación, sin tope de
+    // tiempo: nada distingue un hijo colgado de uno lento. Si se cuelga solo retiene a este hilo de trabajo, y se
+    // termina en cuanto la imagen deja de hacer falta (al pasar a otra o cerrar). false si muere o se cancela: el
+    // proceso queda terminado y no debe reutilizarse.
+    bool call(const HostRequest& request, HostReply& reply, const std::stop_token& stop);
     bool alive() const { return alive_; }
 
 private:
     HostProcess() = default;
-    bool transfer(void* data, DWORD size, bool write, ULONGLONG deadline, const std::stop_token* stop);
+    bool transfer(void* data, DWORD size, bool write);
     void kill();
 
     wil::unique_process_information info_;
     wil::unique_hfile pipe_;
-    wil::unique_event event_{wil::EventOptions::ManualReset};
+    wil::unique_event event_{wil::EventOptions::ManualReset};   // E/S del pipe completada
+    wil::unique_event cancel_{wil::EventOptions::ManualReset};  // la petición en curso ya no hace falta
     bool alive_ = true;
 };
 
@@ -43,7 +48,8 @@ public:
     static constexpr int kMaxHosts = 4;
     static HostPool& Instance();
 
-    std::unique_ptr<HostProcess> acquire();
+    // Espera a que haya uno libre; nullptr si se cancela antes.
+    std::unique_ptr<HostProcess> acquire(const std::stop_token& stop);
     // Devuelve un proceso sano al pool o, si murió, libera su plaza.
     void release(std::unique_ptr<HostProcess> host);
     // Lanza un proceso en segundo plano si no hay ninguno libre (carpeta con PSD/HEIC a la vista).
@@ -54,7 +60,7 @@ private:
 
     wil::unique_handle job_;
     std::mutex mutex_;
-    std::condition_variable available_;
+    std::condition_variable_any available_;
     std::vector<std::unique_ptr<HostProcess>> idle_;
     int live_ = 0;
     bool prewarming_ = false;
@@ -65,8 +71,9 @@ private:
 class IsolatedDecoder final : public IDecoder {
 public:
     // `scalable`: el formato (por su firma) admite vista previa reducida, para descartarla sin
-    // lanzar un proceso. Tras readInfo manda lo que diga el proceso aislado.
-    IsolatedDecoder(HANDLE file, bool scalable) : file_(file), maxDenominator_(scalable ? 8 : 1) {}
+    // lanzar un proceso. Tras readInfo manda lo que diga el proceso aislado. `stop` cancela readInfo.
+    IsolatedDecoder(HANDLE file, bool scalable, std::stop_token stop)
+        : file_(file), stop_(std::move(stop)), maxDenominator_(scalable ? 8 : 1) {}
     ~IsolatedDecoder() override;
 
     bool readInfo(ImageInfo& info) override;
@@ -76,6 +83,7 @@ public:
 
 private:
     HANDLE file_;
+    std::stop_token stop_;
     std::unique_ptr<HostProcess> host_;
     uint32_t maxDenominator_;
     uint32_t width_ = 0, height_ = 0;

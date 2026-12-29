@@ -12,9 +12,6 @@
 
 namespace {
 
-constexpr DWORD kOpenTimeoutMs = 15'000;
-constexpr DWORD kDecodeTimeoutMs = 60'000;  // un decodificador colgado no bloquea el visor
-
 std::wstring HostPath() {
     wchar_t path[MAX_PATH * 4];
     const DWORD length = GetModuleFileNameW(nullptr, path, DWORD(std::size(path)));
@@ -105,10 +102,8 @@ std::unique_ptr<HostProcess> HostProcess::Launch(HANDLE job) {
 }
 
 HostProcess::~HostProcess() {
-    // Al cerrar el pipe el hijo sale solo; si estaba en mal estado ya se terminó en kill().
-    pipe_.reset();
-    if (alive_ && info_.hProcess && WaitForSingleObject(info_.hProcess, 200) == WAIT_TIMEOUT)
-        TerminateProcess(info_.hProcess, 0);
+    // El hijo no guarda nada: se termina sin esperar a que salga por su cuenta.
+    kill();
 }
 
 void HostProcess::kill() {
@@ -125,7 +120,7 @@ uint64_t HostProcess::share(HANDLE handle, DWORD access) const {
     return reinterpret_cast<uintptr_t>(remote);
 }
 
-bool HostProcess::transfer(void* data, DWORD size, bool write, ULONGLONG deadline, const std::stop_token* stop) {
+bool HostProcess::transfer(void* data, DWORD size, bool write) {
     auto* p = static_cast<uint8_t*>(data);
     while (size > 0) {
         OVERLAPPED overlapped{};
@@ -134,14 +129,12 @@ bool HostProcess::transfer(void* data, DWORD size, bool write, ULONGLONG deadlin
                                    : ReadFile(pipe_.get(), p, size, nullptr, &overlapped);
         if (!started && GetLastError() != ERROR_IO_PENDING)
             return false;
-        while (WaitForSingleObject(event_.get(), 20) == WAIT_TIMEOUT) {
-            if ((stop && stop->stop_requested()) || GetTickCount64() > deadline ||
-                WaitForSingleObject(info_.hProcess, 0) == WAIT_OBJECT_0) {
-                DWORD ignored = 0;
-                CancelIoEx(pipe_.get(), &overlapped);
-                GetOverlappedResult(pipe_.get(), &overlapped, &ignored, TRUE);
-                return false;
-            }
+        const HANDLE handles[] = {event_.get(), cancel_.get(), info_.hProcess};
+        if (WaitForMultipleObjects(DWORD(std::size(handles)), handles, FALSE, INFINITE) != WAIT_OBJECT_0) {
+            DWORD ignored = 0;
+            CancelIoEx(pipe_.get(), &overlapped);
+            GetOverlappedResult(pipe_.get(), &overlapped, &ignored, TRUE);
+            return false;
         }
         DWORD done = 0;
         if (!GetOverlappedResult(pipe_.get(), &overlapped, &done, FALSE) || done == 0)
@@ -152,12 +145,12 @@ bool HostProcess::transfer(void* data, DWORD size, bool write, ULONGLONG deadlin
     return true;
 }
 
-bool HostProcess::call(const HostRequest& request, HostReply& reply, DWORD timeoutMs, const std::stop_token* stop) {
+bool HostProcess::call(const HostRequest& request, HostReply& reply, const std::stop_token& stop) {
     VISOR_TRACE_SCOPE("HostCall", TraceLoggingUInt32(uint32_t(request.op), "op"));
-    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    cancel_.ResetEvent();
+    const std::stop_callback onStop(stop, [this] { cancel_.SetEvent(); });
     HostRequest copy = request;
-    if (alive_ && transfer(&copy, sizeof(copy), true, deadline, stop) &&
-        transfer(&reply, sizeof(reply), false, deadline, stop) && reply.magic == kHostMagic)
+    if (alive_ && transfer(&copy, sizeof(copy), true) && transfer(&reply, sizeof(reply), false) && reply.magic == kHostMagic)
         return true;
     kill();
     return false;
@@ -185,10 +178,11 @@ HostPool::HostPool() {
     THROW_IF_WIN32_BOOL_FALSE(SetInformationJobObject(job_.get(), JobObjectBasicUIRestrictions, &ui, sizeof(ui)));
 }
 
-std::unique_ptr<HostProcess> HostPool::acquire() {
+std::unique_ptr<HostProcess> HostPool::acquire(const std::stop_token& stop) {
     VISOR_TRACE_SCOPE("HostAcquire");
     std::unique_lock lock(mutex_);
-    available_.wait(lock, [&] { return !idle_.empty() || live_ < kMaxHosts; });
+    if (!available_.wait(lock, stop, [&] { return !idle_.empty() || live_ < kMaxHosts; }))
+        return nullptr;
     if (!idle_.empty()) {
         auto host = std::move(idle_.back());
         idle_.pop_back();
@@ -240,14 +234,14 @@ IsolatedDecoder::~IsolatedDecoder() {
 }
 
 bool IsolatedDecoder::readInfo(ImageInfo& info) {
-    host_ = HostPool::Instance().acquire();
+    host_ = HostPool::Instance().acquire(stop_);
     if (!host_)
         return false;
     HostRequest request;
     request.op = HostOp::Open;
     request.handle = host_->share(file_, 0);
     HostReply reply;
-    if (!request.handle || !host_->call(request, reply, kOpenTimeoutMs, nullptr) || !reply.ok)
+    if (!request.handle || !host_->call(request, reply, stop_) || !reply.ok)
         return false;
 
     width_ = reply.width;
@@ -294,7 +288,7 @@ bool IsolatedDecoder::decode(const DecodeTarget& target, uint32_t denominator, c
     request.pitch = rowBytes;
     request.pixelFormat = uint32_t(target.format);
     HostReply reply;
-    if (!request.handle || !host_->call(request, reply, kDecodeTimeoutMs, &stop) || !reply.ok)
+    if (!request.handle || !host_->call(request, reply, stop) || !reply.ok)
         return false;
     if (direct)
         return true;

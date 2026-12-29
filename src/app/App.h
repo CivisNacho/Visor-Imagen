@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/FrameTimer.h"
 #include "app/Window.h"
 #include "pipeline/DecodeScheduler.h"
 #include "pipeline/FolderModel.h"
@@ -40,6 +41,7 @@ private:
     void openDialog();
     void navigate(int delta);
     void navigateTo(size_t index);
+    void navigateToEnd(bool last);
     // Muestra lo mejor que haya en caché para la imagen actual y reprograma los trabajos.
     void showCurrent();
     void placeWindow(float imageW, float imageH);
@@ -57,6 +59,8 @@ private:
     void scheduleJobs();
     void onDecoded();
     void onFolderChanged();
+    void onFolderListed();
+    void showFolderCurrent();
     void render();
     // Pide un fotograma para cuando la cola de mensajes se vacíe (ver App.cpp).
     void invalidate();
@@ -69,6 +73,7 @@ private:
     std::wstring describe(bool details = true, bool view = true) const;  // «JPEG · 3840×2400 · 3/15 · 40 %»
     Scene makeScene(double now) const;
     void syncAnimation();
+    void onAnimationTick();
     D2D1_COLOR_F background() const;
     void viewChanged(bool now = false);
     // Vuelve a consultar la pantalla (HDR, blanco SDR, perfil ICC) y adapta la salida si cambió.
@@ -103,12 +108,15 @@ private:
     std::wstring displayedPath_;
     bool displayedIsPreview_ = false;
     size_t frame_ = 0;                                     // fotograma en pantalla (animaciones)
+    std::optional<FrameTimer> frameTimer_;
+    std::optional<FrameTimer::Clock::time_point> frameDue_;  // cuándo toca el siguiente; vacío: sin animación en marcha
     std::wstring viewPath_;                                // imagen para la que se ajustó view_
     std::unordered_map<std::wstring, std::wstring> errors_;  // ruta → error, para no reintentar
     std::unordered_set<std::wstring> noPreview_;              // vista previa innecesaria o fallida
     std::unordered_set<std::wstring> tooBigToPrefetch_;       // gigantes: sin precarga
     std::wstring message_;
     int direction_ = 1;
+    ptrdiff_t pendingSteps_ = 0;  // navegación pedida antes de conocer la carpeta
 
     // Fundido breve al pasar de una imagen a otra: la anterior, tal como se veía, debajo.
     std::shared_ptr<GpuImage> fadeFrom_;

@@ -74,7 +74,7 @@ PSD/PSB (parser propio), HEIC (libheif + libde265, en DLL por ser LGPL) y los TI
 `VisorDecode.exe`, un proceso aparte con token restringido de integridad baja, sin acceso a win32k,
 sin código dinámico ni procesos hijo, y dentro de un job object (memoria acotada, sin UI, se cierra
 con el visor). Recibe el archivo como handle duplicado y devuelve los píxeles en memoria compartida.
-Si falla, se cuelga (60 s) o se cancela la carga, se termina y el visor muestra un error.
+Si falla, se termina y el visor muestra un error; si se cuelga, se termina al pasar a otra imagen o cerrar el visor.
 
 HEIC: imagen principal con rotación/espejo, rejillas y alfa auxiliar; color por perfil ICC o nclx
 (Display P3 de iPhone, BT.2020). Los HEIC/HIF HDR de 10–12 bits (PQ/HLG) se llevan a SDR con la misma
