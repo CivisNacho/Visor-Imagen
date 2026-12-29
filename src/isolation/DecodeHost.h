@@ -69,7 +69,7 @@ private:
     std::jthread prewarmer_;  // último: se une antes de destruir lo demás
 };
 
-// IDecoder que delega en VisorDecode.exe: PSD/PSB (parser propio) y HEIC (libheif).
+// IDecoder que delega en VisorDecode.exe: PSD/PSB (parser propio), HEIC (libheif), SVG (lunasvg) y los TIFF que WIC no abre.
 class IsolatedDecoder final : public IDecoder {
 public:
     // `scalable`: el formato (por su firma) admite vista previa reducida, para descartarla sin
@@ -81,9 +81,13 @@ public:
     bool readInfo(ImageInfo& info) override;
     uint32_t maxScaleDenominator() const override { return maxDenominator_; }
     bool decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) override;
+    bool decodeRegion(const DecodeTarget& target, const VectorRegion& region, const std::stop_token& stop) override;
     bool supportsHdrOutput() const override { return hdrOutput_; }
 
 private:
+    // Envía `request` con la memoria de salida y deja en `target` los width×height píxeles que devuelve el hijo.
+    bool transfer(HostRequest request, const DecodeTarget& target, uint32_t width, uint32_t height, const std::stop_token& stop);
+
     HANDLE file_;
     std::stop_token stop_;
     std::unique_ptr<HostProcess> host_;

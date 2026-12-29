@@ -43,7 +43,7 @@ $raiz = Split-Path $PSScriptRoot -Parent
 $proveedor = '{5b0c6a52-8e0f-4c57-9d0b-3a1e7c2f6d84}'  # el de src/app/Trace.cpp
 $sesion = 'VisorMarcadores'
 $perfilMarcadores = (Join-Path $PSScriptRoot 'Visor.wprp') + '!VisorMarkers'
-$extensiones = '.jpg', '.jpeg', '.png', '.apng', '.gif', '.webp', '.avif', '.jxl', '.heic', '.heif', '.hif', '.psd', '.psb', '.tif', '.tiff', '.bmp'
+$extensiones = '.jpg', '.jpeg', '.png', '.apng', '.gif', '.webp', '.avif', '.jxl', '.heic', '.heif', '.hif', '.psd', '.psb', '.tif', '.tiff', '.bmp', '.svg'
 $limiteSegundos = 60  # por ejecución de --bench: un cuelgue no deja la grabación abierta
 
 # --- Resumen de los marcadores ------------------------------------------------------------------

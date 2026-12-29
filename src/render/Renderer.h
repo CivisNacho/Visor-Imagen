@@ -6,6 +6,7 @@
 #include <wil/resource.h>
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <string_view>
@@ -14,11 +15,19 @@ class GpuImage;
 class Overlay;
 struct OverlayModel;
 
+// Zona de una imagen vectorial dibujada a la escala exacta a la que se ve: sustituye a esa parte de la imagen.
+struct Detail {
+    std::shared_ptr<GpuImage> image;
+    D2D1_RECT_F rect{};  // en coordenadas de la imagen
+    float zoom = 0;      // píxeles por píxel lógico
+};
+
 struct Scene {
     const GpuImage* image = nullptr;
     size_t frame = 0;
     D2D1_MATRIX_3X2_F transform = D2D1::Matrix3x2F::Identity();
     float zoom = 1.0f;
+    const Detail* detail = nullptr;
     D2D1_COLOR_F background{};
     std::wstring_view message;
     float top = 0;          // la imagen se dibuja por debajo de esta y (barra de título)
@@ -29,6 +38,7 @@ struct Scene {
     size_t fadeFrame = 0;
     D2D1_MATRIX_3X2_F fadeTransform = D2D1::Matrix3x2F::Identity();
     float fadeZoom = 1.0f;
+    const Detail* fadeDetail = nullptr;
     float fade = 1.0f;
     // Pico (nits) del contenido HDR en pantalla en float 16; 0 si no hay. Para ajustarlo a la pantalla.
     float contentPeakNits = 0;

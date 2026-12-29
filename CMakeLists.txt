@@ -140,13 +140,16 @@ target_link_libraries(Visor PRIVATE
   d3d11 dxgi d2d1 dwrite dcomp dwmapi shlwapi windowscodecs propsys
 )
 
-# Proceso aislado: decodificadores de mayor riesgo (parser PSD propio, libheif/libde265 en DLL).
+# Proceso aislado: decodificadores de mayor riesgo (parser PSD propio, libheif/libde265 en DLL, lunasvg).
 # Visor.exe nunca carga estas librerías.
 find_package(libheif CONFIG REQUIRED)
 find_package(TIFF REQUIRED)
+find_package(lunasvg CONFIG REQUIRED)
+find_package(ZLIB REQUIRED)
 set(DECODE_HOST_SOURCES
   src/decode/PsdDecoder.cpp
   src/decode/HeifDecoder.cpp
+  src/decode/SvgDecoder.cpp
   src/decode/TiffDecoder.cpp
   src/decode/ColorManager.cpp
   src/decode/Parallel.cpp
@@ -156,7 +159,7 @@ set(DECODE_HOST_SOURCES
 add_executable(VisorDecode WIN32 src/isolation/decode_main.cpp src/app/Trace.cpp ${DECODE_HOST_SOURCES})
 visor_defaults(VisorDecode)
 set_property(TARGET VisorDecode PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-target_link_libraries(VisorDecode PRIVATE ${TURBOJPEG} lcms2::lcms2 heif TIFF::TIFF WIL::WIL)
+target_link_libraries(VisorDecode PRIVATE ${TURBOJPEG} lcms2::lcms2 heif TIFF::TIFF lunasvg::lunasvg ZLIB::ZLIB WIL::WIL)
 add_dependencies(Visor VisorDecode)
 
 # Runtime de MSVC (msvcp140*.dll, vcruntime140*.dll, concrt140.dll) junto al ejecutable: ni la carpeta de salida

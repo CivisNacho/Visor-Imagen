@@ -4,12 +4,14 @@
 #include "decode/Parallel.h"
 #include "i18n/Strings.h"
 #include "pipeline/MappedFile.h"
+#include "view/ViewState.h"
 
 #include <wil/com.h>
 #include <wil/resource.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <optional>
 #include <stdexcept>
@@ -175,6 +177,37 @@ bool DecodePixels(IDecoder& decoder, const DecodeTarget& target, uint32_t denomi
     return SafeDecode(decoder, target, denominator, stop);
 }
 
+// Píxeles por píxel lógico con los que una imagen ajustada a esa pantalla, en cualquier orientación, tiene al menos
+// uno por píxel de pantalla.
+double ScreenFit(const DecodeJob& job, const ImageInfo& info) {
+    const double w = info.width, h = info.height;
+    return std::max(std::min(job.minWidth / w, job.minHeight / h), std::min(job.minWidth / h, job.minHeight / w));
+}
+
+// Imagen vectorial: entera al tamaño de la pantalla, o la zona pedida a su escala.
+void DecodeVector(const GpuFuture& gpu, const DecodeJob& job, IDecoder& decoder, DecodeOutput& out, const std::stop_token& stop) {
+    VectorRegion region = job.region;
+    if (job.kind != DecodeKind::Detail) {
+        out.kind = DecodeKind::Full;
+        const double fit = std::min(ScreenFit(job, out.info), double(ViewState::MaxZoom()));
+        const auto side = [&](uint32_t size) {
+            return uint32_t(std::clamp(std::round(size * fit), 1.0, double(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)));
+        };
+        region = {};
+        region.width = side(out.info.width);
+        region.height = side(out.info.height);
+        region.scaleX = double(region.width) / out.info.width;
+        region.scaleY = double(region.height) / out.info.height;
+    }
+    out.region = region;
+    VISOR_TRACE_SCOPE("DecodeVector", TraceLoggingUInt32(region.width, "width"), TraceLoggingUInt32(region.height, "height"));
+    FrameWriter writer(gpu, region.width, region.height, std::nullopt);
+    if (writer.ok() && SafeDecodeRegion(decoder, writer.target(), region, stop))
+        out.frames.push_back(writer.take());
+    else
+        out.error = i18n::Text(i18n::S::DecodeFailed);
+}
+
 // Archivo → decodificador → textura staging mapeada. Se ejecuta en un hilo de trabajo.
 DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, const std::stop_token& stop) {
     DecodeOutput out;
@@ -194,6 +227,10 @@ DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, con
             out.error = i18n::Text(i18n::S::Unsupported);
         } else if (!SafeReadInfo(*decoder, out.info)) {
             out.error = i18n::Text(i18n::S::Corrupt);
+        } else if (out.info.vector) {
+            DecodeVector(gpu, job, *decoder, out, stop);
+        } else if (job.kind == DecodeKind::Detail) {
+            out.error = i18n::Text(i18n::S::Unsupported);  // el archivo ha cambiado y ya no es vectorial
         } else if (uint32_t pw = 0, ph = 0; job.kind == DecodeKind::Preview && !out.info.animated &&
                                             (out.info.width > job.minWidth || out.info.height > job.minHeight) &&
                                             decoder->embeddedPreview(pw, ph)) {
@@ -208,9 +245,7 @@ DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, con
             if (job.kind == DecodeKind::Preview && !out.info.animated) {
                 // La escala más pequeña que, ajustada a la pantalla (en cualquier orientación), todavía tiene al
                 // menos un píxel por píxel de pantalla: con la vista ajustada se ve igual que la completa.
-                const double w = out.info.width, h = out.info.height;
-                const double fit = std::max(std::min(job.minWidth / w, job.minHeight / h),
-                                            std::min(job.minWidth / h, job.minHeight / w));
+                const double fit = ScreenFit(job, out.info);
                 while (denominator * 2 <= decoder->maxScaleDenominator() && denominator * 2 * fit <= 1.0)
                     denominator *= 2;
             }

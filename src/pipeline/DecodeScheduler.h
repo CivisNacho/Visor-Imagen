@@ -15,7 +15,8 @@
 #include <thread>
 #include <vector>
 
-enum class DecodeKind { Preview, Full };
+// Detail: una zona de una imagen vectorial a la escala exacta a la que se ve.
+enum class DecodeKind { Preview, Full, Detail };
 
 struct DecodeJob {
     std::wstring path;
@@ -23,11 +24,13 @@ struct DecodeJob {
     int priority = 0;  // menor = más urgente
     // Preview: la pantalla en la que se muestra. La imagen se reduce hasta lo que aún basta para verla ajustada a
     // ella; si no se puede reducir, el resultado es la completa (DecodeOutput::kind).
+    // Las vectoriales se dibujan siempre a ese tamaño, y son la completa.
     uint32_t minWidth = 0;
     uint32_t minHeight = 0;
     // Precarga de una vecina: si resulta ser gigante (teselada) se descarta sin reservar memoria;
     // se decodificará cuando se llegue a ella.
     bool prefetch = false;
+    VectorRegion region{};  // Detail
 };
 
 struct DecodeOutput {
@@ -39,6 +42,7 @@ struct DecodeOutput {
     std::wstring error;
     bool skipped = false;  // Preview innecesaria: el formato no escala o la imagen ya cabe en pantalla
     bool hdrMode = false;  // decodificada para una pantalla HDR (setHdrOutput)
+    VectorRegion region{};  // Detail: la zona que cubre su único fotograma
     double ms = 0;
 };
 

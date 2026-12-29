@@ -25,6 +25,14 @@ bool SafeDecode(IDecoder& decoder, const DecodeTarget& target, uint32_t denomina
     }
 }
 
+bool SafeDecodeRegion(IDecoder& decoder, const DecodeTarget& target, const VectorRegion& region, const std::stop_token& stop) {
+    __try {
+        return decoder.decodeRegion(target, region, stop);
+    } __except (InPageFilter(GetExceptionCode())) {
+        return false;
+    }
+}
+
 bool SafeDecodeEmbeddedPreview(IDecoder& decoder, const DecodeTarget& target, const std::stop_token& stop) {
     __try {
         return decoder.decodeEmbeddedPreview(target, stop);

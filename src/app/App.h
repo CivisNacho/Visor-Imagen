@@ -80,6 +80,8 @@ private:
     void dragZoomSlider(float x);
     std::wstring describe(bool details = true, bool view = true) const;  // «JPEG · 3840×2400 · 3/15 · 40 %»
     Scene makeScene(double now) const;
+    std::optional<VectorRegion> missingDetail() const;
+    void dropFade();
     void syncAnimation();
     void onAnimationTick();
     D2D1_COLOR_F background() const;
@@ -100,6 +102,8 @@ private:
     void releaseMemory(bool now = false);
     bool previewSuffices(const GpuImage& preview) const;
     bool displaySettled() const;
+    // Además, si es vectorial, nítida al zoom actual (pruebas).
+    bool displaySharp() const { return displaySettled() && !missingDetail(); }
     SIZE screenSize() const;
     std::string memoryReport() const;
 
@@ -115,12 +119,16 @@ private:
     std::shared_ptr<GpuImage> displayed_;                  // imagen en pantalla (puede ser la anterior)
     std::wstring displayedPath_;
     bool displayedIsPreview_ = false;
+    Detail detail_;                                        // vectorial: la zona visible, a la escala a la que se ve
+    VectorRegion detailRegion_;                            // la que se pidió para detail_
+    bool detailRequested_ = false;                         // hay otra en camino
     size_t frame_ = 0;                                     // fotograma en pantalla (animaciones)
     std::optional<FrameTimer> frameTimer_;
     std::optional<FrameTimer::Clock::time_point> frameDue_;  // cuándo toca el siguiente; vacío: sin animación en marcha
     std::wstring viewPath_;                                // imagen para la que se ajustó view_
     std::unordered_map<std::wstring, std::wstring> errors_;  // ruta → error, para no reintentar
     std::unordered_set<std::wstring> noPreview_;              // vista previa innecesaria o fallida
+    std::unordered_set<std::wstring> noDetail_;                // vectoriales que no se han podido dibujar ampliadas
     std::unordered_set<std::wstring> tooBigToPrefetch_;       // gigantes: sin precarga
     std::wstring message_;
     int direction_ = 1;
@@ -128,6 +136,7 @@ private:
 
     // Fundido breve al pasar de una imagen a otra: la anterior, tal como se veía, debajo.
     std::shared_ptr<GpuImage> fadeFrom_;
+    Detail fadeDetail_;
     D2D1_MATRIX_3X2_F fadeTransform_{};
     float fadeZoom_ = 1;
     size_t fadeFrame_ = 0;

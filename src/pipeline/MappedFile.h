@@ -17,6 +17,7 @@ public:
     bool open(const std::wstring& path);
     // Toma posesión de un handle ya abierto (el proceso aislado lo recibe duplicado).
     bool open(HANDLE file);
+    void close();
     std::span<const uint8_t> bytes() const { return {view_, size_}; }
     HANDLE handle() const { return file_.get(); }
 

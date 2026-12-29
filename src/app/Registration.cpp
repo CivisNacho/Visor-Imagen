@@ -31,7 +31,8 @@ constexpr Format kFormats[] = {
     {L"hif", i18n::S::TypeHeif},   {L"psd", i18n::S::TypePsd},    {L"psb", i18n::S::TypePsb},
     {L"tif", i18n::S::TypeTiff},   {L"tiff", i18n::S::TypeTiff},  {L"bmp", i18n::S::TypeBmp},
     {L"dib", i18n::S::TypeBmp},    {L"ico", i18n::S::TypeIcon},   {L"jxr", i18n::S::TypeJxr},
-    {L"wdp", i18n::S::TypeJxr},    {L"dds", i18n::S::TypeDds},
+    {L"wdp", i18n::S::TypeJxr},    {L"dds", i18n::S::TypeDds},    {L"svg", i18n::S::TypeSvg},
+    {L"svgz", i18n::S::TypeSvg},
 };
 
 std::wstring ExePath() {

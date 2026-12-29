@@ -8,7 +8,8 @@
 class ViewState {
 public:
     // Tamaño almacenado y orientación EXIF (1–8), que se aplica antes de la rotación del usuario.
-    void setImage(uint32_t width, uint32_t height, uint8_t orientation = 1);
+    // `vector`: se puede ampliar sin perder nitidez, así que al ajustar llena la vista aunque sea pequeña.
+    void setImage(uint32_t width, uint32_t height, uint8_t orientation = 1, bool vector = false);
     void setViewport(float width, float height);
 
     void fit();
@@ -33,6 +34,9 @@ public:
     static float MaxZoom();
     // Imagen (píxeles de origen) → pantalla (píxeles físicos).
     D2D1_MATRIX_3X2_F transform() const;
+    // La misma al terminar la animación en curso.
+    D2D1_MATRIX_3X2_F targetTransform() const;
+    D2D1_SIZE_F viewport() const { return {vw_, vh_}; }
 
     float rotatedWidth() const { return quarter_ & 1 ? ih_ : iw_; }
     float rotatedHeight() const { return quarter_ & 1 ? iw_ : ih_; }
@@ -40,6 +44,7 @@ public:
 private:
     float fitZoom() const;
     void clampPan();
+    D2D1_MATRIX_3X2_F compose(float zoom, D2D1_POINT_2F pan, bool turning) const;
     void snap() {
         dispZoom_ = zoom_;
         dispPan_ = pan_;
@@ -58,4 +63,5 @@ private:
     float angle_ = 0;      // destino del giro en grados (continuo, con signo)
     float dispAngle_ = 0;  // el que se dibuja
     bool fitMode_ = true;
+    bool vector_ = false;
 };

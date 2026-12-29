@@ -262,6 +262,8 @@ bool IsolatedDecoder::readInfo(ImageInfo& info) {
     info.orientation = reply.orientation >= 1 && reply.orientation <= 8 ? reply.orientation : 1;
     info.hdr = reply.hdr;
     info.peakNits = reply.peakNits;
+    info.vector = reply.vector;
+    info.paper = reply.paper;
     hdrOutput_ = reply.hdrOutput;
     switch (reply.format) {
     case HostFormat::Psd: info.format = L"PSD"; break;
@@ -269,16 +271,35 @@ bool IsolatedDecoder::readInfo(ImageInfo& info) {
     case HostFormat::PsdThumbnail: info.format = i18n::Text(i18n::S::PsdThumbnail); break;
     case HostFormat::Heic: info.format = L"HEIC"; break;
     case HostFormat::Tiff: info.format = L"TIFF"; break;
+    case HostFormat::Svg: info.format = L"SVG"; break;
     default: info.format = L"aislado"; break;
     }
     return width_ > 0 && height_ > 0;
 }
 
 bool IsolatedDecoder::decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) {
+    HostRequest request;
+    request.op = HostOp::Decode;
+    request.denominator = denominator;
+    return transfer(request, target, ScaledSize(width_, denominator), ScaledSize(height_, denominator), stop);
+}
+
+bool IsolatedDecoder::decodeRegion(const DecodeTarget& target, const VectorRegion& region, const std::stop_token& stop) {
+    HostRequest request;
+    request.op = HostOp::Region;
+    request.x = region.x;
+    request.y = region.y;
+    request.scaleX = region.scaleX;
+    request.scaleY = region.scaleY;
+    request.width = region.width;
+    request.height = region.height;
+    return transfer(request, target, region.width, region.height, stop);
+}
+
+bool IsolatedDecoder::transfer(HostRequest request, const DecodeTarget& target, uint32_t width, uint32_t height,
+                               const std::stop_token& stop) {
     if (!host_ || !host_->alive())
         return false;
-    const uint32_t width = ScaledSize(width_, denominator);
-    const uint32_t height = ScaledSize(height_, denominator);
     // El destino ya es una sección compacta (imagen teselada): el hijo escribe en ella directamente.
     const uint32_t rowBytes = width * BytesPerPixel(target.format);
     const bool direct = target.section && target.pitch == rowBytes;
@@ -290,10 +311,7 @@ bool IsolatedDecoder::decode(const DecodeTarget& target, uint32_t denominator, c
         if (!section)
             return false;
     }
-    HostRequest request;
-    request.op = HostOp::Decode;
     request.handle = host_->share(direct ? static_cast<HANDLE>(target.section) : section.get(), FILE_MAP_READ | FILE_MAP_WRITE);
-    request.denominator = denominator;
     request.pitch = rowBytes;
     request.pixelFormat = uint32_t(target.format);
     HostReply reply;

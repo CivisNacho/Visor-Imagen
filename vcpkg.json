@@ -19,6 +19,7 @@
     "libjxl",
     "libspng",
     "libwebp",
+    "lunasvg",
     {
       "name": "tiff",
       "default-features": false,

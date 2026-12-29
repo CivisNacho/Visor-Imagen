@@ -21,7 +21,8 @@ std::wstring LowerExtension(const std::wstring& name) {
 }
 
 bool IsIsolatedExtension(const std::wstring& ext) {
-    return ext == L"psd" || ext == L"psb" || ext == L"heic" || ext == L"heif" || ext == L"hif";
+    return ext == L"psd" || ext == L"psb" || ext == L"heic" || ext == L"heif" || ext == L"hif" ||
+           ext == L"svg" || ext == L"svgz";
 }
 
 bool SameName(const std::wstring& a, const std::wstring& b) {

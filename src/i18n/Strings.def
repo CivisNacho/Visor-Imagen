@@ -94,6 +94,7 @@ VISOR_TEXT(TypeBmp, L"Imagen de mapa de bits", L"Bitmap image", L"Image bitmap",
 VISOR_TEXT(TypeIcon, L"Icono", L"Icon", L"Icône", L"Symbol", L"Icona", L"Ícone", L"圖示", L"图标", L"アイコン", L"आइकन")
 VISOR_TEXT(TypeJxr, L"Imagen JPEG XR", L"JPEG XR image", L"Image JPEG XR", L"JPEG-XR-Bild", L"Immagine JPEG XR", L"Imagem JPEG XR", L"JPEG XR 圖片", L"JPEG XR 图片", L"JPEG XR 画像", L"JPEG XR छवि")
 VISOR_TEXT(TypeDds, L"Textura DirectDraw", L"DirectDraw texture", L"Texture DirectDraw", L"DirectDraw-Textur", L"Texture DirectDraw", L"Textura DirectDraw", L"DirectDraw 紋理", L"DirectDraw 纹理", L"DirectDraw テクスチャ", L"DirectDraw टेक्सचर")
+VISOR_TEXT(TypeSvg, L"Imagen SVG", L"SVG image", L"Image SVG", L"SVG-Bild", L"Immagine SVG", L"Imagem SVG", L"SVG 圖片", L"SVG 图片", L"SVG 画像", L"SVG छवि")
 
 // Instalador y desinstalador
 VISOR_TEXT(SetupTitle, L"Instalar Visor", L"Install Visor", L"Installer Visor", L"Visor installieren", L"Installa Visor", L"Instalar o Visor", L"安裝 Visor", L"安装 Visor", L"Visor のインストール", L"Visor इंस्टॉल करें")

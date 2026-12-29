@@ -4,12 +4,14 @@
 #include "app/Trace.h"
 #include "decode/HeifDecoder.h"
 #include "decode/PsdDecoder.h"
+#include "decode/SvgDecoder.h"
 #include "decode/TiffDecoder.h"
 #include "isolation/Protocol.h"
 #include "pipeline/MappedFile.h"
 
 #include <windows.h>
 
+#include <cstring>
 #include <cwchar>
 #include <memory>
 
@@ -27,15 +29,49 @@ bool PipeTransfer(HANDLE pipe, void* data, DWORD size, bool write) {
     return true;
 }
 
+// Qué archivo es y cuándo se escribió.
+struct FileVersion {
+    bool known = false;
+    FILE_ID_INFO id{};
+    int64_t written = 0, size = 0;
+    bool operator==(const FileVersion& other) const {
+        return known == other.known && written == other.written && size == other.size &&
+               std::memcmp(&id, &other.id, sizeof(id)) == 0;
+    }
+};
+
+FileVersion VersionOf(HANDLE file) {
+    FileVersion version;
+    FILE_BASIC_INFO basic{};
+    LARGE_INTEGER size{};
+    version.known = GetFileInformationByHandleEx(file, FileIdInfo, &version.id, sizeof(version.id)) &&
+                    GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)) && GetFileSizeEx(file, &size);
+    version.written = basic.LastWriteTime.QuadPart;
+    version.size = size.QuadPart;
+    return version;
+}
+
 struct Session {
     MappedFile file;
     std::unique_ptr<IDecoder> decoder;
     HostFormat format = HostFormat::Unknown;
+    FileVersion version;
+    HostReply reply;
 };
 
-std::unique_ptr<Session> Open(HANDLE file, HostReply& reply) {
+// `previous`: la sesión anterior. Un SVG se vuelve a abrir por cada zona que se dibuja al ampliarlo: si es el mismo, se
+// sigue con el documento ya leído.
+std::unique_ptr<Session> Open(HANDLE file, std::unique_ptr<Session> previous, HostReply& reply) {
     VISOR_TRACE_SCOPE("HostOpen");
+    const FileVersion version = VersionOf(file);
+    if (previous && previous->format == HostFormat::Svg && version.known && previous->version == version) {
+        CloseHandle(file);
+        reply = previous->reply;
+        return previous;
+    }
+    previous.reset();
     auto session = std::make_unique<Session>();
+    session->version = version;
     if (!session->file.open(file))
         return nullptr;
     const auto bytes = session->file.bytes();
@@ -47,6 +83,9 @@ std::unique_ptr<Session> Open(HANDLE file, HostReply& reply) {
     } else if (TiffDecoder::Probe(bytes)) {
         session->decoder = std::make_unique<TiffDecoder>(bytes);
         session->format = HostFormat::Tiff;
+    } else if (SvgDecoder::Probe(bytes)) {
+        session->decoder = std::make_unique<SvgDecoder>(bytes);
+        session->format = HostFormat::Svg;
     } else {
         session->decoder = std::make_unique<HeifDecoder>(bytes);
         session->format = HostFormat::Heic;
@@ -66,6 +105,11 @@ std::unique_ptr<Session> Open(HANDLE file, HostReply& reply) {
     reply.hdr = info.hdr;
     reply.hdrOutput = session->decoder->supportsHdrOutput();
     reply.peakNits = info.peakNits;
+    reply.vector = info.vector;
+    reply.paper = info.paper;
+    session->reply = reply;
+    if (session->format == HostFormat::Svg)
+        session->file.close();  // ya está leído entero: el programa que lo edita puede volver a guardarlo
     return session;
 }
 
@@ -79,7 +123,11 @@ bool Decode(Session& session, const HostRequest& request) {
     target.format = request.pixelFormat == uint32_t(PixelFormat::Rgba16F) && session.decoder->supportsHdrOutput()
                         ? PixelFormat::Rgba16F
                         : PixelFormat::Bgra8;
-    const bool ok = SafeDecode(*session.decoder, target, request.denominator, std::stop_token{});
+    const bool ok = request.op == HostOp::Region
+                        ? SafeDecodeRegion(*session.decoder, target,
+                                           {request.x, request.y, request.scaleX, request.scaleY, request.width, request.height},
+                                           std::stop_token{})
+                        : SafeDecode(*session.decoder, target, request.denominator, std::stop_token{});
     UnmapViewOfFile(view);
     return ok;
 }
@@ -103,9 +151,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int) {
             return 0;  // el visor cerró el pipe
         HostReply reply;
         if (request.op == HostOp::Open) {
-            session.reset();
-            session = Open(reinterpret_cast<HANDLE>(request.handle), reply);
-        } else if (request.op == HostOp::Decode && session) {
+            session = Open(reinterpret_cast<HANDLE>(request.handle), std::move(session), reply);
+        } else if ((request.op == HostOp::Decode || request.op == HostOp::Region) && session) {
             reply.ok = Decode(*session, request);
         } else if (request.handle) {
             CloseHandle(reinterpret_cast<HANDLE>(request.handle));

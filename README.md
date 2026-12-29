@@ -50,8 +50,8 @@ predeterminadas > Visor, donde se elige para cada formato (o «Establecer valor 
 Si se mueve `Visor.exe`, al abrirlo desde la nueva ruta se actualiza el registro. `--unregister` lo
 borra todo.
 
-Formatos: JPEG (incl. CMYK), PNG, APNG, GIF, WebP, AVIF y JPEG XL (estáticos y animados), HEIC y
-PSD/PSB, y vía WIC TIFF, BMP, ICO, JPEG XR y DDS (los TIFF que WIC no abre, como YCbCr sin comprimir,
+Formatos: JPEG (incl. CMYK), PNG, APNG, GIF, WebP, AVIF y JPEG XL (estáticos y animados), HEIC,
+PSD/PSB, SVG y SVGZ, y vía WIC TIFF, BMP, ICO, JPEG XR y DDS (los TIFF que WIC no abre, como YCbCr sin comprimir,
 CIELAB o de 2–7 bits, pasan a libtiff). Se respeta la orientación EXIF (y `irot`/`imir` en AVIF) y los
 perfiles ICC embebidos se convierten a sRGB con Little CMS (las imágenes sRGB van por el camino
 rápido, sin conversión).
@@ -97,8 +97,8 @@ Administrador de tareas. No está disponible en el paquete MSIX. `--unregister` 
 
 ### Decodificación aislada
 
-PSD/PSB (parser propio), HEIC (libheif + libde265, en DLL por ser LGPL) y los TIFF que WIC rechaza
-(libtiff, primera página) se decodifican en
+PSD/PSB (parser propio), HEIC (libheif + libde265, en DLL por ser LGPL), SVG (lunasvg) y los TIFF que
+WIC rechaza (libtiff, primera página) se decodifican en
 `VisorDecode.exe`, un proceso aparte con token restringido de integridad baja, sin acceso a win32k,
 sin código dinámico ni procesos hijo, y dentro de un job object (memoria acotada, sin UI, se cierra
 con el visor). Recibe el archivo como handle duplicado y devuelve los píxeles en memoria compartida.
@@ -110,6 +110,23 @@ curva que AVIF y JPEG XL. Las secuencias HEIF animadas muestran solo la imagen p
 
 PSD: imagen compuesta de 1/8/16/32 bits en Bitmap, Gris, Indexado, RGB, CMYK, Multicanal, Duotono
 y Lab, sin comprimir o RLE; si no hay compuesta real se usa la miniatura.
+
+### SVG
+
+Los dibuja [lunasvg](https://github.com/sammycage/lunasvg) en el proceso aislado, con las fuentes de Windows. La versión
+publicada no tiene filtros: `ports/lunasvg` se los añade (desenfoques, sombras, matrices de color, iluminación, mezcla,
+turbulencia...) con un parche que parte de su [PR 263](https://github.com/sammycage/lunasvg/pull/263), con el cálculo de
+los píxeles rehecho según la especificación y comparado con Chromium.
+
+Se dibuja entero al tamaño de la pantalla y, en cuanto se elige otro zoom, la zona visible otra vez a la
+escala exacta (`DecodeKind::Detail`), así que se ve nítido hasta el 6400 %. Mientras llega se ve lo que había, ampliado. Al
+ajustar llena la ventana aunque su tamaño natural sea pequeño. Si el dibujo es oscuro sobre transparente se pone una hoja
+blanca debajo: en el fondo oscuro del visor no se vería.
+
+No se admiten: animaciones y scripts (se ve el dibujo fijo), archivos externos enlazados (solo imágenes incluidas en el
+propio SVG), las funciones de filtro de CSS (`filter: drop-shadow(...)`), `mix-blend-mode` ni las variables CSS definidas en
+el archivo (sí su valor de reserva, `var(--color, #ccc)`). Un texto cuya fuente no tenga algún carácter (chino, emojis) lo
+deja en blanco.
 
 ### Imágenes gigantes
 

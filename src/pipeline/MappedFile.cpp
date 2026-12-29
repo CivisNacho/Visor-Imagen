@@ -1,8 +1,16 @@
 #include "pipeline/MappedFile.h"
 
 MappedFile::~MappedFile() {
+    close();
+}
+
+void MappedFile::close() {
     if (view_)
         UnmapViewOfFile(view_);
+    view_ = nullptr;
+    size_ = 0;
+    mapping_.reset();
+    file_.reset();
 }
 
 bool MappedFile::open(const std::wstring& path) {

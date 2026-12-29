@@ -415,7 +415,7 @@ void App::refreshDisplay() {
     if (hdrChanged) {
         // Las imágenes HDR se decodifican distinto en cada modo (float 16 o con tone-mapping a SDR).
         cache_->removeIf([](const GpuImage& image) { return image.info().hdr; });
-        fadeFrom_.reset();
+        dropFade();
         if (displayed_ && displayed_->info().hdr) {
             displayed_.reset();
             displayedPath_.clear();
@@ -453,6 +453,11 @@ bool App::fading(double now) const {
     return fadeFrom_ && now - fadeStart_ < kFadeSeconds;
 }
 
+void App::dropFade() {
+    fadeFrom_.reset();
+    fadeDetail_ = {};
+}
+
 void App::onDeviceLost() {
     // Driver actualizado, GPU reiniciada o desconectada: se recrea todo sin cerrar la app.
     // La vista (zoom, paneo, rotación) se conserva porque viewPath_ no cambia.
@@ -460,7 +465,8 @@ void App::onDeviceLost() {
         THROW_HR(DXGI_ERROR_DEVICE_REMOVED);
     scheduler_.reset();
     displayed_.reset();
-    fadeFrom_.reset();
+    detail_ = {};
+    dropFade();
     cache_ = std::make_unique<ImageCache>(kStartupCacheBudget);
     renderer_.reset();
     gpu_.reset();
@@ -484,11 +490,14 @@ void App::enterBackground() {
     displayed_.reset();
     displayedPath_.clear();
     displayedIsPreview_ = false;
-    fadeFrom_.reset();
+    detail_ = {};
+    detailRequested_ = false;
+    dropFade();
     viewPath_.clear();
     syncAnimation();
     errors_.clear();
     noPreview_.clear();
+    noDetail_.clear();
     tooBigToPrefetch_.clear();
     stamps_.clear();
     prefetch_.clear();
@@ -572,6 +581,7 @@ void App::openFile(const std::wstring& path) {
     openStart_ = Clock::now();
     errors_.clear();
     noPreview_.clear();
+    noDetail_.clear();
     tooBigToPrefetch_.clear();
     pendingSteps_ = 0;
     // La imagen se empieza a decodificar ya; la carpeta la lista otro hilo y llega con WM_APP_FOLDER_CHANGED.
@@ -595,7 +605,7 @@ void App::openDialog() {
     const auto leave = wil::scope_exit([this] { --dialogs_; });
     auto dialog = wil::CoCreateInstance<IFileOpenDialog>(CLSID_FileOpenDialog);
     const COMDLG_FILTERSPEC filters[] = {
-        {i18n::Text(i18n::S::FilterImages), L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.apng;*.gif;*.webp;*.avif;*.jxl;*.heic;*.heif;*.hif;*.psd;*.psb;*.tif;*.tiff;*.bmp;*.dib;*.ico;*.jxr;*.wdp;*.dds"},
+        {i18n::Text(i18n::S::FilterImages), L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.apng;*.gif;*.webp;*.avif;*.jxl;*.heic;*.heif;*.hif;*.psd;*.psb;*.tif;*.tiff;*.bmp;*.dib;*.ico;*.jxr;*.wdp;*.dds;*.svg;*.svgz"},
         {i18n::Text(i18n::S::FilterAll), L"*.*"},
     };
     dialog->SetFileTypes(ARRAYSIZE(filters), filters);
@@ -704,6 +714,7 @@ void App::showCurrent() {
             // Otra imagen (no la versión completa de la misma): fundido desde la anterior tal como se veía.
             if (displayed_ && previousPath != currentPath_ && !bench_) {
                 fadeFrom_ = displayed_;
+                fadeDetail_ = std::move(detail_);
                 fadeTransform_ = view_.transform();
                 fadeZoom_ = view_.zoom();
                 fadeFrame_ = frame_ < displayed_->frameCount() ? frame_ : 0;
@@ -713,19 +724,22 @@ void App::showCurrent() {
                              TraceLoggingBoolean(!full, "preview"));
             frame_ = 0;
             displayed_ = std::move(best);
+            detail_ = {};
         }
         displayedPath_ = currentPath_;
         displayedIsPreview_ = !full;
         message_.clear();
         if (viewPath_ != currentPath_) {
             const bool hadImage = !viewPath_.empty();
-            view_.setImage(displayed_->width(), displayed_->height(), displayed_->info().orientation);
+            view_.setImage(displayed_->width(), displayed_->height(), displayed_->info().orientation,
+                           displayed_->info().vector);
             viewPath_ = currentPath_;
             if (hadImage)
                 resizeWindowToImage();
         }
     } else if (error != errors_.end()) {
         displayed_.reset();
+        detail_ = {};
         displayedPath_.clear();
         viewPath_.clear();
         message_ = error->second;
@@ -935,6 +949,59 @@ bool App::displaySettled() const {
     return displayed_ && displayedPath_ == currentPath_ && (!displayedIsPreview_ || previewSuffices(*displayed_));
 }
 
+// La zona visible de una imagen vectorial, al zoom de destino, si lo que hay dibujado no la cubre píxel a píxel. Con un
+// margen alrededor para que al desplazarse un poco no haga falta otra, y cuadrada con los píxeles de la pantalla.
+// Con una tecla de navegación pulsada no se pide: la imagen está de paso.
+std::optional<VectorRegion> App::missingDetail() const {
+    if (navigationHeld_ || !displayed_ || !displayed_->info().vector || displayedPath_ != currentPath_ ||
+        viewPath_ != currentPath_ || noDetail_.contains(currentPath_))
+        return {};
+    using Matrix = D2D1::Matrix3x2F;
+    const auto map = [](const Matrix& matrix, const D2D1_RECT_F& r) {  // giros de 90°: sigue siendo un rectángulo
+        const auto a = matrix.TransformPoint({r.left, r.top}), b = matrix.TransformPoint({r.right, r.bottom});
+        return D2D1::RectF(std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y));
+    };
+    constexpr float kTolerance = 0.1f;  // píxeles: el error de las coordenadas en coma flotante
+    const D2D1_MATRIX_3X2_F target = view_.targetTransform();
+    const Matrix toScreen = *Matrix::ReinterpretBaseType(&target);
+    Matrix toImage = toScreen;
+    const float zoom = view_.targetZoom(), width = float(displayed_->width()), height = float(displayed_->height());
+    if (!toImage.Invert())
+        return {};
+    const D2D1_RECT_F exact = map(toScreen, D2D1::RectF(0, 0, width, height));
+    const D2D1_RECT_F image = D2D1::RectF(std::floor(exact.left + kTolerance), std::floor(exact.top + kTolerance),
+                                          std::ceil(exact.right - kTolerance), std::ceil(exact.bottom - kTolerance));
+    const D2D1_SIZE_F view = view_.viewport();
+    const auto inView = [&](float marginX, float marginY) {
+        return D2D1::RectF(std::max(image.left, -marginX), std::max(image.top, -marginY),
+                           std::min(image.right, std::ceil(view.width) + marginX), std::min(image.bottom, std::ceil(view.height) + marginY));
+    };
+    const D2D1_RECT_F visible = inView(0, 0);
+    if (visible.right <= visible.left || visible.bottom <= visible.top)
+        return {};
+    // La imagen entera ya está a esa escala (pantalla completa), o lo está el detalle que hay.
+    if (std::abs(displayed_->pixelRatio() - zoom) * std::max(width, height) < kTolerance)
+        return {};
+    if (detail_.image && detail_.zoom == zoom) {
+        const D2D1_RECT_F have = map(toScreen, detail_.rect);
+        const auto aligned = [&](float v) { return std::abs(v - std::round(v)) < kTolerance; };
+        if (have.left < visible.left + kTolerance && have.top < visible.top + kTolerance &&
+            have.right > visible.right - kTolerance && have.bottom > visible.bottom - kTolerance && aligned(have.left) && aligned(have.top))
+            return {};
+    }
+    const D2D1_RECT_F source = map(toImage, inView(std::round(view.width / 8), std::round(view.height / 8)));
+    VectorRegion region;
+    region.x = source.left;
+    region.y = source.top;
+    region.scaleX = region.scaleY = zoom;
+    region.width = uint32_t(std::max(1L, std::lround((source.right - source.left) * zoom)));
+    region.height = uint32_t(std::max(1L, std::lround((source.bottom - source.top) * zoom)));
+    // Si es justo la que hay, no se puede afinar más (coordenadas enormes): no se pide sin fin.
+    if (detail_.image && region == detailRegion_)
+        return {};
+    return region;
+}
+
 // Tamaño de la pantalla de la ventana: las imágenes se reducen hasta lo que aún basta a pantalla completa.
 SIZE App::screenSize() const {
     MONITORINFO mi{sizeof(mi)};
@@ -960,7 +1027,21 @@ void App::scheduleJobs() {
         if (!preview && !noPreview_.contains(currentPath_))
             jobs.push_back({currentPath_, DecodeKind::Preview, 0, UINT(screen.cx), UINT(screen.cy)});
         else if (!preview || !previewSuffices(*preview))
-            jobs.push_back({currentPath_, DecodeKind::Full, 1});
+            jobs.push_back({currentPath_, DecodeKind::Full, 1, UINT(screen.cx), UINT(screen.cy)});
+    }
+    // Vectorial: además de entera al tamaño de la pantalla, la zona visible a la escala exacta a la que se ve. De una en
+    // una: la que esté en marcha se deja terminar aunque la vista haya cambiado (cancelarla cuesta un proceso) y al
+    // llegar se vuelve a mirar qué falta.
+    std::vector<std::wstring> keepRunning;
+    detailRequested_ = false;
+    if (full && full->info().vector) {
+        keepRunning.push_back(currentPath_);
+        if (const auto region = missingDetail()) {
+            DecodeJob job{currentPath_, DecodeKind::Detail, 1};
+            job.region = *region;
+            jobs.push_back(std::move(job));
+            detailRequested_ = true;
+        }
     }
     // Prefetch por orden de utilidad: ±1 y ±2 y después +3/+4 en la dirección en que se navega y -3/-4 en la otra;
     // nunca más de ±4. Las vecinas se guardan reducidas a la pantalla, así que ±4 cabe en menos memoria que ±2 a
@@ -982,7 +1063,6 @@ void App::scheduleJobs() {
     // Al navegar deprisa la actual casi nunca está lista: no se empiezan precargas, pero las que ya estaban en
     // marcha hacia donde se avanza se dejan terminar. Son las de los próximos pasos: cancelarlas obligaba a
     // decodificarlas otra vez desde cero (un 40 % del trabajo de una ráfaga se perdía así).
-    std::vector<std::wstring> keepRunning;
     for (const int offset : {1, -1, 2, -2, 3, 4, -3, -4}) {
         const ptrdiff_t i = ptrdiff_t(folder_.index()) + direction_ * offset;
         if (cacheIdle_ || folder_.empty() || i < 0 || i >= ptrdiff_t(folder_.size()))
@@ -1031,6 +1111,27 @@ void App::onDecoded() {
     for (auto& out : results) {
         if (out.info.hdr && out.hdrMode != display_.hdr)
             continue;  // decodificada para la otra pantalla: se vuelve a pedir
+        if (out.kind == DecodeKind::Detail) {
+            detailRequested_ = false;
+            if (!out.error.empty()) {
+                noDetail_.insert(out.path);
+            } else if (displayed_ && displayedPath_ == out.path) {
+                try {
+                    ImageInfo info = out.info;
+                    info.width = out.region.width;
+                    info.height = out.region.height;
+                    const float zoom = float(out.region.scaleX);
+                    detail_ = {std::make_shared<GpuImage>(*gpu_, out.frames, info),
+                               D2D1::RectF(float(out.region.x), float(out.region.y), float(out.region.x + out.region.width / out.region.scaleX),
+                                           float(out.region.y + out.region.height / out.region.scaleY)),
+                               zoom};
+                    detailRegion_ = out.region;
+                } catch (...) {
+                    noDetail_.insert(out.path);
+                }
+            }
+            continue;
+        }
         stamps_[out.path] = StampOf(out.path);
         if (out.kind == DecodeKind::Preview && (out.skipped || !out.error.empty())) {
             // Un fallo de la vista previa no importa: la decodificación completa decide.
@@ -1114,6 +1215,7 @@ void App::onFolderChanged() {
         }
         errors_.erase(path);
         noPreview_.erase(path);
+        noDetail_.erase(path);
         tooBigToPrefetch_.erase(path);
         it = stamps_.erase(it);
     }
@@ -1126,6 +1228,7 @@ void App::showFolderCurrent() {
     if (folder_.empty()) {
         currentPath_.clear();
         displayed_.reset();
+        detail_ = {};
         message_ = i18n::Text(i18n::S::Hint);
         updateTitle();
         invalidate();
@@ -1156,13 +1259,15 @@ void App::render() {
     // dibujando mientras haya fadeFrom_, así que el último fotograma nunca queda a medio fundir.
     const double now = Now();
     if (fadeFrom_ && !fading(now))
-        fadeFrom_.reset();
+        dropFade();
     // Sin nada que mostrar todavía (primera carga en curso) no se encola un frame vacío.
     if (!renderer_ || (!displayed_ && message_.empty()))
         return;
     updateLayout();
     prepareOverlay(now);
     updateLayout(false);  // el panel de información desliza: la imagen cede su espacio fotograma a fotograma
+    if (!detailRequested_ && missingDetail())
+        scheduleJobs();
     bool ok = false;
     try {
         ok = renderer_->render(makeScene(now));
@@ -1237,7 +1342,8 @@ void App::buildInfo() {
         if (displayed_->tiled())
             format += std::wstring(L" · ") + i18n::Text(i18n::S::Tiled);
         rows.push_back({L"", i18n::Text(i18n::S::RowFormat), format});
-        rows.push_back({L"", i18n::Text(i18n::S::RowDimensions), std::format(L"{} × {} px · {:.1f} MP", w, h, double(w) * h / 1e6)});
+        rows.push_back({L"", i18n::Text(i18n::S::RowDimensions), info.vector ? std::format(L"{} × {} px", w, h)
+                                                                               : std::format(L"{} × {} px · {:.1f} MP", w, h, double(w) * h / 1e6)});
     }
     WIN32_FILE_ATTRIBUTE_DATA attributes{};
     if (GetFileAttributesExW(currentPath_.c_str(), GetFileExInfoStandard, &attributes)) {
@@ -1347,6 +1453,8 @@ Scene App::makeScene(double now) const {
     const auto offset = D2D1::Matrix3x2F::Translation(0, contentTop_);
     scene.transform = view_.transform() * offset;
     scene.zoom = view_.zoom();
+    if (displayed_ && detail_.image)
+        scene.detail = &detail_;
     scene.top = contentTop_;
     scene.bottom = contentBottom_;
     if (renderer_ && layoutWidth_ > 0 && layoutWidth_ < float(renderer_->width()))
@@ -1360,6 +1468,8 @@ Scene App::makeScene(double now) const {
         scene.fadeFrame = fadeFrame_;
         scene.fadeTransform = fadeTransform_ * offset;
         scene.fadeZoom = fadeZoom_;
+        if (fadeDetail_.image)
+            scene.fadeDetail = &fadeDetail_;
         if (fadeFrom_->hdrPixels())
             scene.contentPeakNits = std::max(scene.contentPeakNits, fadeFrom_->info().peakNits);
     }
@@ -1540,7 +1650,7 @@ void App::benchStep() {
                                         renderer_->lastDrawMs, renderer_->lastPresentMs);
             if (displayedIsPreview_ && benchPreviewMs_ < 0)
                 benchPreviewMs_ = MsSince(openStart_);
-            if (displaySettled()) {
+            if (displaySharp()) {
                 benchFullMs_ = MsSince(openStart_);
                 benchProcessMs_ = MsSinceProcessStart();
                 benchPhase_ = 1;
@@ -1567,7 +1677,7 @@ void App::benchStep() {
         benchPhase_ = 1;
         if (dumpZoom_ > 0)
             view_.setZoomImmediately(dumpZoom_);
-        if (!displaySettled()) {  // con ese zoom la versión reducida ya no basta: se espera a la completa
+        if (!displaySharp()) {  // con ese zoom la versión reducida ya no basta: se espera a la completa o al detalle
             benchPhase_ = 0;
             scheduleJobs();
             return;
@@ -1816,7 +1926,8 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_KEYUP:
     case WM_KILLFOCUS:  // la tecla se soltará en otra ventana
-        navigationHeld_ = false;
+        if (std::exchange(navigationHeld_, false) && displayed_ && displayed_->info().vector)
+            invalidate();  // la imagen en la que se ha parado se dibuja a su escala exacta
         break;
 
     case WM_KEYDOWN: {
@@ -1944,7 +2055,7 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, kIdleCacheTimer);
             cacheIdle_ = true;
             cache_->keepOnly({currentPath_});
-            fadeFrom_.reset();
+            dropFade();
             scheduleJobs();
             scheduleRelease();
             if (bench_)

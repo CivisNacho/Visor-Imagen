@@ -5,6 +5,7 @@
 #include "decode/JpegDecoder.h"
 #include "decode/JxlImageDecoder.h"
 #include "decode/PngDecoder.h"
+#include "decode/SvgDecoder.h"
 #include "decode/TiffDecoder.h"
 #include "decode/WebpDecoder.h"
 #include "decode/WicDecoder.h"
@@ -44,10 +45,12 @@ std::unique_ptr<IDecoder> CreateDecoder(std::span<const uint8_t> bytes, HANDLE f
         return std::make_unique<AvifDecoder>(bytes);
     if (JxlImageDecoder::Probe(bytes))
         return std::make_unique<JxlImageDecoder>(bytes);
-    // Formatos de mayor riesgo (parser propio, libheif): en el proceso aislado VisorDecode.exe.
+    // Formatos de mayor riesgo (parser propio, libheif, lunasvg): en el proceso aislado VisorDecode.exe.
     const bool psd = bytes.size() >= 4 && std::memcmp(bytes.data(), "8BPS", 4) == 0;
     if (psd || IsHeif(bytes))
         return file ? std::make_unique<IsolatedDecoder>(file, psd, stop) : nullptr;
+    if (SvgDecoder::Probe(bytes))
+        return file ? std::make_unique<IsolatedDecoder>(file, false, stop) : nullptr;
     // Respaldo universal: TIFF, BMP, ICO, JPEG XR, DDS y los códecs instalados en el sistema.
     if (auto wic = WicDecoder::Create(bytes))
         return wic;
@@ -60,7 +63,7 @@ std::unique_ptr<IDecoder> CreateDecoder(std::span<const uint8_t> bytes, HANDLE f
 bool IsSupportedExtension(std::wstring_view extension) {
     for (const wchar_t* known : {L"jpg", L"jpeg", L"jpe", L"jfif", L"png", L"apng", L"gif", L"webp", L"avif", L"jxl",
                                  L"heic", L"heif", L"hif", L"psd", L"psb", L"tif", L"tiff", L"bmp", L"dib", L"ico",
-                                 L"jxr", L"wdp", L"dds"}) {
+                                 L"jxr", L"wdp", L"dds", L"svg", L"svgz"}) {
         if (extension == known)
             return true;
     }

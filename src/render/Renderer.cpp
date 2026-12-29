@@ -419,6 +419,10 @@ void Renderer::prepareImages(const Scene& scene) {
         scene.image->prepare(gpu_, scene.zoom);
     if (scene.fadeFrom)
         scene.fadeFrom->prepare(gpu_, scene.fadeZoom);
+    if (scene.detail)
+        scene.detail->image->prepare(gpu_, scene.zoom / scene.detail->zoom);
+    if (scene.fadeDetail)
+        scene.fadeDetail->image->prepare(gpu_, scene.fadeZoom / scene.fadeDetail->zoom);
 }
 
 void Renderer::draw(const Scene& scene) {
@@ -428,14 +432,47 @@ void Renderer::draw(const Scene& scene) {
     dc->Clear(scene.background);
 
     // Reducción: cúbica de alta calidad sobre el mip más cercano (residuo <= 2x).
-    // Ampliación: cúbica hasta 400 %, luego píxeles nítidos.
-    const auto modeFor = [](float zoom) {
+    // Ampliación: cúbica hasta 400 %, luego píxeles nítidos (que en una vectorial no significan nada).
+    const auto modeFor = [](const GpuImage* image, float zoom) {
+        if (image->info().vector)
+            return zoom < image->pixelRatio() ? D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC : D2D1_INTERPOLATION_MODE_CUBIC;
         return zoom < 1.0f   ? D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
                : zoom < 4.0f ? D2D1_INTERPOLATION_MODE_CUBIC
                              : D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
     };
     const auto bounds = [](const GpuImage* image) {
         return D2D1::RectF(0.0f, 0.0f, float(image->width()), float(image->height()));
+    };
+    // La imagen con su detalle, si lo tiene. Puede haber transparencia, así que donde está el detalle no se dibuja la
+    // imagen: solo las franjas que lo rodean.
+    const auto drawImage = [&](const GpuImage* image, size_t frame, const Detail* detail, float zoom, float opacity) {
+        const auto whole = bounds(image);
+        if (image->info().paper) {
+            wil::com_ptr<ID2D1SolidColorBrush> white;
+            if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White, opacity), white.put())))
+                dc->FillRectangle(whole, white.get());
+        }
+        ID2D1Bitmap1* bitmap = image->levelFor(zoom, frame);
+        const auto mode = modeFor(image, zoom);
+        if (!detail) {
+            dc->DrawBitmap(bitmap, &whole, opacity, mode, nullptr, nullptr);
+            return;
+        }
+        const D2D1_RECT_F& d = detail->rect;
+        const auto size = bitmap->GetSize();
+        const float sx = size.width / whole.right, sy = size.height / whole.bottom;
+        dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);  // las franjas encajan sin líneas entre ellas
+        const float top = std::clamp(d.top, 0.0f, whole.bottom), bottom = std::clamp(d.bottom, 0.0f, whole.bottom);
+        for (const auto& strip : {D2D1::RectF(0, 0, whole.right, top), D2D1::RectF(0, bottom, whole.right, whole.bottom),
+                                  D2D1::RectF(0, top, d.left, bottom), D2D1::RectF(d.right, top, whole.right, bottom)}) {
+            if (strip.right <= strip.left || strip.bottom <= strip.top)
+                continue;
+            const auto source = D2D1::RectF(strip.left * sx, strip.top * sy, strip.right * sx, strip.bottom * sy);
+            dc->DrawBitmap(bitmap, &strip, opacity, mode, &source, nullptr);
+        }
+        const float scale = zoom / detail->zoom;
+        dc->DrawBitmap(detail->image->levelFor(scale), &d, opacity, modeFor(detail->image.get(), scale), nullptr, nullptr);
+        dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     };
     const bool clipped = (scene.top > 0 || scene.bottom > 0 || scene.right > 0) && (scene.image || scene.fadeFrom);
     if (clipped)  // las barras superior e inferior y el panel de información quedan libres (Mica)
@@ -447,11 +484,8 @@ void Renderer::draw(const Scene& scene) {
     if (fading) {
         // La anterior se desvanece fuera de la nueva y sigue opaca bajo ella, para que el fundido no
         // deje ver el fondo a medio camino.
-        const auto dest = bounds(scene.fadeFrom);
-        ID2D1Bitmap1* bitmap = scene.fadeFrom->levelFor(scene.fadeZoom, scene.fadeFrame);
-        const auto mode = modeFor(scene.fadeZoom);
         dc->SetTransform(scene.fadeTransform);
-        dc->DrawBitmap(bitmap, &dest, 1.0f - scene.fade, mode, nullptr, nullptr);
+        drawImage(scene.fadeFrom, scene.fadeFrame, scene.fadeDetail, scene.fadeZoom, 1.0f - scene.fade);
         const auto m = *D2D1::Matrix3x2F::ReinterpretBaseType(&scene.transform);
         const auto newDest = bounds(scene.image);
         float x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
@@ -463,7 +497,7 @@ void Renderer::draw(const Scene& scene) {
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
         dc->PushAxisAlignedClip(D2D1::RectF(x0, y0, x1, y1), D2D1_ANTIALIAS_MODE_ALIASED);
         dc->SetTransform(scene.fadeTransform);
-        dc->DrawBitmap(bitmap, &dest, 1.0f, mode, nullptr, nullptr);
+        drawImage(scene.fadeFrom, scene.fadeFrame, scene.fadeDetail, scene.fadeZoom, 1.0f);
         dc->PopAxisAlignedClip();
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
         dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -472,16 +506,14 @@ void Renderer::draw(const Scene& scene) {
     }
 
     if (scene.image) {
-        const auto mode = modeFor(scene.zoom);
-        const auto dest = bounds(scene.image);
         dc->SetTransform(scene.transform);
-        dc->DrawBitmap(scene.image->levelFor(scene.zoom, scene.frame), &dest, 1.0f, mode, nullptr, nullptr);
+        drawImage(scene.image, scene.frame, scene.detail, scene.zoom, 1.0f);
         // Imagen teselada: sobre la vista general, los tiles del nivel que toca. Se suben pocos por
         // fotograma para no dar tirones; los que faltan llegan en los siguientes.
         if (scene.image->tiled()) {
             int budget = scene.allTiles ? INT_MAX : kTileUploadsPerFrame;
             tilesPending_ = !scene.image->drawTiles(dc, scene.transform, D2D1::SizeF(float(width_), float(height_)),
-                                                    scene.zoom, mode, budget);
+                                                    scene.zoom, modeFor(scene.image, scene.zoom), budget);
         }
     }
     if (fading) {

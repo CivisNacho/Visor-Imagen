@@ -15,6 +15,8 @@ struct ImageInfo {
     uint8_t orientation = 1;  // EXIF 1–8; se aplica en la vista, nunca a los píxeles
     bool hdr = false;         // PQ/HLG: tone-mapping a SDR, o en FP16 en una pantalla HDR
     float peakNits = 0;       // HDR: luminancia máxima del contenido (CLLI o supuesta)
+    bool vector = false;      // SVG: width×height es su tamaño natural, y se dibuja a cualquier escala (decodeRegion)
+    bool paper = false;       // dibujo oscuro sobre transparente: en el fondo oscuro del visor no se vería; va sobre blanco
     const wchar_t* format = L"";
 };
 
@@ -72,6 +74,15 @@ inline uint32_t ScaledSize(uint32_t size, uint32_t denominator) {
     return (size + denominator - 1) / denominator;
 }
 
+// Zona de una imagen vectorial y la escala a la que se dibuja: `width`×`height` píxeles desde el punto (x, y) de la
+// imagen, con `scaleX`×`scaleY` píxeles por cada píxel lógico.
+struct VectorRegion {
+    double x = 0, y = 0;
+    double scaleX = 1, scaleY = 1;
+    uint32_t width = 0, height = 0;
+    bool operator==(const VectorRegion&) const = default;
+};
+
 class IDecoder {
 public:
     virtual ~IDecoder() = default;
@@ -89,6 +100,8 @@ public:
     virtual bool supportsHdrOutput() const { return false; }
     // `denominator` es una potencia de 2 <= maxScaleDenominator(). En animaciones, el primer fotograma.
     virtual bool decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) = 0;
+    // Solo si info.vector: dibuja esa zona a esa escala, en BGRA8 premultiplicado.
+    virtual bool decodeRegion(const DecodeTarget&, const VectorRegion&, const std::stop_token&) { return false; }
     // Solo si info.animated: el siguiente fotograma (empezando por el primero), ya compuesto
     // sobre el lienzo completo. Las animaciones se decodifican solo por esta vía.
     virtual FrameResult decodeNextFrame(const DecodeTarget&, uint32_t& /*delayMs*/, const std::stop_token&) {
@@ -115,4 +128,5 @@ bool SafeReadInfo(IDecoder& decoder, ImageInfo& info);
 bool SafeDecode(IDecoder& decoder, const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop);
 FrameResult SafeDecodeNextFrame(IDecoder& decoder, const DecodeTarget& target, uint32_t& delayMs,
                                 const std::stop_token& stop);
+bool SafeDecodeRegion(IDecoder& decoder, const DecodeTarget& target, const VectorRegion& region, const std::stop_token& stop);
 bool SafeDecodeEmbeddedPreview(IDecoder& decoder, const DecodeTarget& target, const std::stop_token& stop);
