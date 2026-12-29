@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Marcadores ETW del visor (src/app/Trace.cpp). Se combina con los perfiles de Windows:
+     wpr -start CPU -start tools\Visor.wprp!VisorMarkers -filemode -->
+<WindowsPerformanceRecorder Version="1.0" Author="Visor">
+  <Profiles>
+    <EventCollector Id="VisorCollector" Name="Visor markers">
+      <BufferSize Value="256"/>
+      <Buffers Value="64"/>
+    </EventCollector>
+
+    <EventProvider Id="VisorProvider" Name="5b0c6a52-8e0f-4c57-9d0b-3a1e7c2f6d84" Level="5"/>
+
+    <Profile Id="VisorMarkers.Verbose.File" Name="VisorMarkers" DetailLevel="Verbose" LoggingMode="File"
+             Description="Marcadores de fases de Visor">
+      <Collectors>
+        <EventCollectorId Value="VisorCollector">
+          <EventProviders>
+            <EventProviderId Value="VisorProvider"/>
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+
+    <Profile Id="VisorMarkers.Verbose.Memory" Base="VisorMarkers.Verbose.File" Name="VisorMarkers" DetailLevel="Verbose"
+             LoggingMode="Memory" Description="Marcadores de fases de Visor"/>
+  </Profiles>
+</WindowsPerformanceRecorder>

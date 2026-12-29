@@ -73,6 +73,7 @@ add_executable(Visor WIN32
   src/render/Display.cpp
   src/app/main.cpp
   src/app/App.cpp
+  src/app/Trace.cpp
   src/app/Window.cpp
   src/app/Registration.cpp
   src/app/Visor.manifest
@@ -104,10 +105,19 @@ add_executable(Visor WIN32
 
 set(TURBOJPEG $<IF:$<TARGET_EXISTS:libjpeg-turbo::turbojpeg>,libjpeg-turbo::turbojpeg,libjpeg-turbo::turbojpeg-static>)
 
+# Perfilado (preset x64-profile): el mismo código optimizado que Release, más símbolos y marcadores ETW.
+option(VISOR_PROFILE "Release con símbolos (.pdb) y marcadores ETW" OFF)
+
 function(visor_defaults target)
   target_include_directories(${target} PRIVATE src)
   target_compile_definitions(${target} PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8 /MP /EHsc)
+  if(VISOR_PROFILE)
+    target_compile_definitions(${target} PRIVATE VISOR_PROFILE)
+    target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:/Zi>)
+    # /DEBUG desactiva por defecto OPT:REF y OPT:ICF: se piden para que el ejecutable sea el de Release.
+    target_link_options(${target} PRIVATE $<$<CONFIG:Release>:/DEBUG:FULL /OPT:REF /OPT:ICF /INCREMENTAL:NO>)
+  endif()
 endfunction()
 
 visor_defaults(Visor)
@@ -139,7 +149,7 @@ set(DECODE_HOST_SOURCES
   src/decode/SafeDecode.cpp
   src/pipeline/MappedFile.cpp
 )
-add_executable(VisorDecode WIN32 src/isolation/decode_main.cpp ${DECODE_HOST_SOURCES})
+add_executable(VisorDecode WIN32 src/isolation/decode_main.cpp src/app/Trace.cpp ${DECODE_HOST_SOURCES})
 visor_defaults(VisorDecode)
 set_property(TARGET VisorDecode PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 target_link_libraries(VisorDecode PRIVATE ${TURBOJPEG} lcms2::lcms2 heif TIFF::TIFF WIL::WIL)

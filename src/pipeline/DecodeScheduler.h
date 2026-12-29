@@ -57,8 +57,11 @@ public:
 
     // Sustituye el conjunto de trabajos deseados. Los que no aparecen se cancelan
     // (en cola o en marcha); los que ya están en marcha o terminados no se repiten.
-    void setJobs(std::vector<DecodeJob> jobs);
+    // `keepRunning`: imágenes que no se piden ahora pero que, si ya se están decodificando, se dejan terminar.
+    void setJobs(std::vector<DecodeJob> jobs, const std::vector<std::wstring>& keepRunning = {});
     std::vector<DecodeOutput> takeResults();
+    // Hay resultados sin recoger.
+    bool hasResults();
     // Nada en cola ni decodificándose.
     bool idle();
     // Pantalla HDR: las imágenes HDR se decodifican en float 16 sin tone-mapping (desde el próximo trabajo).

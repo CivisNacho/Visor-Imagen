@@ -1,0 +1,2 @@
+# Los parches de vcpkg se aplican tal cual: con CRLF, git apply los rechaza.
+*.patch -text

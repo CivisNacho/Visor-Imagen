@@ -25,6 +25,16 @@
       "cacheVariables": { "VCPKG_TARGET_TRIPLET": "arm64-windows-visor" }
     },
     {
+      "name": "x64-profile",
+      "displayName": "Perfilado x64 (Release con símbolos y marcadores ETW)",
+      "inherits": "x64",
+      "binaryDir": "${sourceDir}/build/x64-profile",
+      "cacheVariables": {
+        "VISOR_PROFILE": "ON",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/build/x64/vcpkg_installed"
+      }
+    },
+    {
       "name": "x64-fuzz",
       "displayName": "Fuzzers (libFuzzer + ASan)",
       "inherits": "x64",
@@ -37,9 +47,11 @@
     { "name": "x86-release", "configurePreset": "x86", "configuration": "Release" },
     { "name": "arm64-release", "configurePreset": "arm64", "configuration": "Release" },
     { "name": "x64-debug", "configurePreset": "x64", "configuration": "Debug" },
+    { "name": "x64-profile", "configurePreset": "x64-profile", "configuration": "Release" },
     { "name": "x64-fuzz", "configurePreset": "x64-fuzz", "configuration": "Release" }
   ],
   "testPresets": [
-    { "name": "x64", "configurePreset": "x64", "configuration": "Release", "output": { "outputOnFailure": true } }
+    { "name": "x64", "configurePreset": "x64", "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "x64-profile", "configurePreset": "x64-profile", "configuration": "Release", "output": { "outputOnFailure": true } }
   ]
 }

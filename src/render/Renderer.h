@@ -5,6 +5,7 @@
 
 #include <wil/resource.h>
 
+#include <functional>
 #include <string>
 #include <string_view>
 #include <string_view>
@@ -60,7 +61,7 @@ public:
     bool frameReady() const { return frameReady_; }
     // Compila por adelantado los shaders de D2D del primer frame y presenta el fondo.
     // Se llama mientras el primer archivo se decodifica, con el hilo de UI ocioso.
-    void warmUp(D2D1_COLOR_F background);
+    void warmUp(D2D1_COLOR_F background, const std::function<bool()>& stop);
     // Dibuja la escena fuera de pantalla y la guarda como PNG (modo --bench --dump, para pruebas).
     // En HDR, el PNG es la salida scRGB vista en SDR (recortada en el blanco SDR) y lastDumpPeakNits
     // dice la luminancia máxima que se habría enviado a la pantalla.

@@ -1,6 +1,7 @@
 // VisorDecode.exe: proceso aislado (integridad baja, sin win32k, dentro de un job) que ejecuta
 // los decodificadores de mayor riesgo. Atiende peticiones por el pipe que recibe en --pipe.
 // No abre rutas: el archivo y la memoria de salida llegan como handles duplicados por el visor.
+#include "app/Trace.h"
 #include "decode/HeifDecoder.h"
 #include "decode/PsdDecoder.h"
 #include "decode/TiffDecoder.h"
@@ -33,6 +34,7 @@ struct Session {
 };
 
 std::unique_ptr<Session> Open(HANDLE file, HostReply& reply) {
+    VISOR_TRACE_SCOPE("HostOpen");
     auto session = std::make_unique<Session>();
     if (!session->file.open(file))
         return nullptr;
@@ -68,6 +70,7 @@ std::unique_ptr<Session> Open(HANDLE file, HostReply& reply) {
 }
 
 bool Decode(Session& session, const HostRequest& request) {
+    VISOR_TRACE_SCOPE("HostDecode", TraceLoggingUInt32(request.denominator, "denominator"));
     wil::unique_handle section(reinterpret_cast<HANDLE>(request.handle));
     auto* view = static_cast<uint8_t*>(MapViewOfFile(section.get(), FILE_MAP_WRITE, 0, 0, 0));
     if (!view)
@@ -84,6 +87,8 @@ bool Decode(Session& session, const HostRequest& request) {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR commandLine, int) {
+    VISOR_TRACE_SESSION();
+    VISOR_TRACE_MARK("HostMain");
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     // Sin CommandLineToArgvW: shell32 arrastra user32, y win32k está deshabilitado en este proceso.
     const wchar_t* argument = std::wcsstr(commandLine, L"--pipe ");

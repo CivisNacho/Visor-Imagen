@@ -1,5 +1,7 @@
 #include "app/App.h"
 
+#include "app/Trace.h"
+
 #include <dxgi1_4.h>
 #include <psapi.h>
 #include <shellapi.h>
@@ -228,7 +230,10 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
     mark("main");
     // El dispositivo D3D11 tarda 100–200 ms en el driver: se crea en paralelo con la ventana y con la
     // decodificación de la primera imagen (que mientras tanto escribe en RAM).
-    auto d3d = std::async(std::launch::async, [dedicated = dedicatedGpu_] { return GpuDevice::CreateD3D11(dedicated); });
+    auto d3d = std::async(std::launch::async, [dedicated = dedicatedGpu_] {
+        VISOR_TRACE_SCOPE("CreateD3D");
+        return GpuDevice::CreateD3D11(dedicated);
+    });
     window_.create(instance, this);
     mark("window");
     // Los botones de la app en la barra de título reciben clics; el resto de la barra arrastra la ventana.
@@ -261,6 +266,7 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
     // Visible ya, con Mica y los botones de sistema; el contenido llega con el dispositivo.
     ShowWindow(window_.hwnd(), bench_ ? SW_SHOWNOACTIVATE : showCommand);
     mark("shown");
+    VISOR_TRACE_MARK("WindowShown");
 
     cache_ = std::make_unique<ImageCache>(kStartupCacheBudget);
     display_ = queryDisplay();  // antes de decodificar: decide el formato de las imágenes HDR
@@ -272,8 +278,12 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
     mark("open");
     createGraphics(d3d.get());
     mark("graphics");
+    // La primera imagen suele estar ya decodificada: se muestra sin más. Si no, mientras llega se preparan los
+    // caminos de dibujo, y se deja a medias en cuanto llega: precalentar no debe retrasarla.
+    if (scheduler_->hasResults())
+        onDecoded();
     if (!displayed_ && message_.empty())
-        renderer_->warmUp(background());
+        renderer_->warmUp(background(), [this] { return scheduler_->hasResults(); });
     render();
     mark("first_frame");
     if (!dumpPath_.empty() && currentPath_.empty()) {  // --dump sin archivo: el estado vacío
@@ -331,6 +341,7 @@ void App::startScheduler() {
 }
 
 void App::createGraphics(GpuDevice::D3D d3d) {
+    VISOR_TRACE_SCOPE("CreateGraphics");
     const HWND hwnd = window_.hwnd();
     RECT rc{};
     GetClientRect(hwnd, &rc);
@@ -443,6 +454,7 @@ void App::onDeviceLost() {
 }
 
 void App::openFile(const std::wstring& path) {
+    VISOR_TRACE_SCOPE("OpenFile");
     imageChosen();
     openStart_ = Clock::now();
     errors_.clear();
@@ -502,6 +514,7 @@ void App::navigate(int delta) {
 void App::navigateTo(size_t index) {
     if (folder_.empty() || index == folder_.index())
         return;
+    VISOR_TRACE_SCOPE("Navigate", TraceLoggingUInt64(index, "index"));
     imageChosen();
     folder_.moveTo(index);
     currentPath_ = folder_.current();
@@ -523,10 +536,14 @@ void App::scheduleRelease() {
 // no son vecinas y se devuelve al sistema la memoria que el driver retiene de las texturas liberadas (staging de
 // cada decodificación, imágenes descartadas): tras pasar imágenes grandes, cientos de MB de RAM en una GPU
 // integrada. Trim tarda ~0,1 ms por MB.
+// Con una tecla de navegación pulsada tampoco: el hueco entre dos repeticiones no es reposo, y tras una ráfaga el
+// Trim retiene la interfaz unos 100 ms. Al soltarla, WM_KEYUP despierta el bucle de mensajes y se vuelve a mirar.
+// Mientras tanto scheduleJobs suelta las imágenes que se dejan atrás, y el driver reutiliza su memoria.
 // Con `now`, aunque el visor esté ocupado: el sistema pide la memoria para otras aplicaciones.
 void App::releaseMemory(bool now) {
-    if (!now && (animating() || (scheduler_ && !scheduler_->idle())))
+    if (!now && (navigationHeld_ || animating() || (scheduler_ && !scheduler_->idle())))
         return;  // sigue pendiente: al acabar la última decodificación llega su mensaje y se vuelve a mirar
+    VISOR_TRACE_SCOPE("ReleaseMemory");
     releasePending_ = false;
     const uint64_t released = cache_->releaseUnprotected();
     if (!gpu_)
@@ -567,6 +584,8 @@ void App::showCurrent() {
                 fadeFrame_ = frame_ < displayed_->frameCount() ? frame_ : 0;
                 fadeStart_ = Now();
             }
+            VISOR_TRACE_MARK("ShowImage", TraceLoggingWideString(FileName(currentPath_).c_str(), "file"),
+                             TraceLoggingBoolean(!full, "preview"));
             frame_ = 0;
             displayed_ = std::move(best);
         }
@@ -833,9 +852,13 @@ void App::scheduleJobs() {
     uint64_t planned = shown ? shown->bytes() : 0;
     int priority = 2;
     prefetch_.clear();
+    // Al navegar deprisa la actual casi nunca está lista: no se empiezan precargas, pero las que ya estaban en
+    // marcha hacia donde se avanza se dejan terminar. Son las de los próximos pasos: cancelarlas obligaba a
+    // decodificarlas otra vez desde cero (un 40 % del trabajo de una ráfaga se perdía así).
+    std::vector<std::wstring> keepRunning;
     for (const int offset : {1, -1, 2, -2, 3, 4, -3, -4}) {
         const ptrdiff_t i = ptrdiff_t(folder_.index()) + direction_ * offset;
-        if (!currentDone || folder_.empty() || i < 0 || i >= ptrdiff_t(folder_.size()))
+        if (cacheIdle_ || folder_.empty() || i < 0 || i >= ptrdiff_t(folder_.size()))
             continue;
         const std::wstring& path = folder_.at(size_t(i));
         const auto cachedFull = cache_->full(path);
@@ -846,6 +869,11 @@ void App::scheduleJobs() {
         if (planned > cache_->budget())
             break;
         keep.push_back(path);
+        if (!currentDone) {
+            if (offset > 0)
+                keepRunning.push_back(path);
+            continue;
+        }
         if (!cached && !errors_.contains(path) && !tooBigToPrefetch_.contains(path)) {
             const DecodeKind kind = noPreview_.contains(path) ? DecodeKind::Full : DecodeKind::Preview;
             jobs.push_back({path, kind, priority++, UINT(screen.cx), UINT(screen.cy), true});
@@ -853,11 +881,13 @@ void App::scheduleJobs() {
         }
     }
     cache_->setProtected(std::move(keep));
+    if (navigationHeld_)
+        cache_->releaseUnprotected();
     // Otras aplicaciones necesitan la memoria (el sistema ha bajado el presupuesto por debajo de lo que se usa):
     // se libera ya, aunque se esté navegando.
     if (overBudget)
         releaseMemory(true);
-    scheduler_->setJobs(std::move(jobs));
+    scheduler_->setJobs(std::move(jobs), keepRunning);
 }
 
 void App::onDecoded() {
@@ -884,6 +914,8 @@ void App::onDecoded() {
         if (cacheIdle_ && out.path != currentPath_)
             continue;  // precarga que llega con la caché ya en reposo
         try {
+            VISOR_TRACE_SCOPE("Upload", TraceLoggingWideString(FileName(out.path).c_str(), "file"),
+                              TraceLoggingBoolean(out.kind == DecodeKind::Preview, "preview"));
             const auto uploadStart = Clock::now();
             cache_->put(out.path, out.kind == DecodeKind::Preview,
                         out.tiled ? std::make_shared<GpuImage>(*gpu_, std::move(out.tiled), out.info)
@@ -1380,6 +1412,7 @@ void App::benchStep() {
         return finish(MsSince(burstStart_));
     if (benchPhase_ == 4 && burstLeft_ != 0) {
         benchPhase_ = 8;
+        navigationHeld_ = burstMs_ <= 33;  // a ese ritmo, la ráfaga equivale a mantener pulsada la tecla
         SetTimer(window_.hwnd(), kBurstTimer, burstMs_, nullptr);
         return;
     }
@@ -1569,8 +1602,17 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         navigate(GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? -1 : 1);
         return TRUE;
 
+    case WM_KEYUP:
+    case WM_KILLFOCUS:  // la tecla se soltará en otra ventana
+        navigationHeld_ = false;
+        break;
+
     case WM_KEYDOWN: {
         const bool ctrl = GetKeyState(VK_CONTROL) < 0;
+        switch (wp) {
+        case VK_RIGHT: case VK_NEXT: case VK_SPACE: case VK_LEFT: case VK_PRIOR: case VK_BACK:
+            navigationHeld_ = true;
+        }
         switch (wp) {
         case VK_RIGHT:
         case VK_NEXT:
@@ -1681,6 +1723,7 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 burstReturn_ = -1;  // la vuelta ya está en marcha
             } else if (burstLeft_ == 0) {
                 KillTimer(hwnd, kBurstTimer);
+                navigationHeld_ = false;
                 benchDetail_ += std::format("{}={}; ", burstReturn_ < 0 ? "return_misses" : "burst_misses", burstMisses_);
                 burstStart_ = Clock::now();
                 benchPhase_ = 9;

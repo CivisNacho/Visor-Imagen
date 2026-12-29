@@ -1,5 +1,6 @@
 #include "isolation/DecodeHost.h"
 
+#include "app/Trace.h"
 #include "i18n/Strings.h"
 
 #include <wil/result.h>
@@ -42,6 +43,7 @@ wil::unique_handle LowIntegrityToken() {
 }  // namespace
 
 std::unique_ptr<HostProcess> HostProcess::Launch(HANDLE job) {
+    VISOR_TRACE_SCOPE("HostLaunch");
     static std::atomic<uint32_t> counter;
     const std::wstring name = std::format(L"\\\\.\\pipe\\visor-decode-{}-{}", GetCurrentProcessId(), counter++);
     std::unique_ptr<HostProcess> host(new HostProcess());
@@ -151,6 +153,7 @@ bool HostProcess::transfer(void* data, DWORD size, bool write, ULONGLONG deadlin
 }
 
 bool HostProcess::call(const HostRequest& request, HostReply& reply, DWORD timeoutMs, const std::stop_token* stop) {
+    VISOR_TRACE_SCOPE("HostCall", TraceLoggingUInt32(uint32_t(request.op), "op"));
     const ULONGLONG deadline = GetTickCount64() + timeoutMs;
     HostRequest copy = request;
     if (alive_ && transfer(&copy, sizeof(copy), true, deadline, stop) &&
@@ -183,6 +186,7 @@ HostPool::HostPool() {
 }
 
 std::unique_ptr<HostProcess> HostPool::acquire() {
+    VISOR_TRACE_SCOPE("HostAcquire");
     std::unique_lock lock(mutex_);
     available_.wait(lock, [&] { return !idle_.empty() || live_ < kMaxHosts; });
     if (!idle_.empty()) {

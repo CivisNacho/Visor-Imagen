@@ -1,5 +1,6 @@
 #include "pipeline/DecodeScheduler.h"
 
+#include "app/Trace.h"
 #include "i18n/Strings.h"
 #include "pipeline/MappedFile.h"
 
@@ -77,9 +78,10 @@ public:
     const DecodeTarget& target() const { return target_; }
     // Puede esperar a que exista el dispositivo (solo al arrancar).
     StagingFrame take() {
+        VISOR_TRACE_SCOPE("StagingFinish");
         unmap();
         if (memory_[0] || memory_[1]) {
-            const GpuDevice& gpu = *gpu_.get();
+            const GpuDevice& gpu = waitDevice();
             createStaging(gpu);
             const uint8_t* sources[4] = {target_.data, target_.planes[0], target_.planes[1], target_.planes[2]};
             const uint32_t pitches[4] = {target_.pitch, target_.planePitch[0], target_.planePitch[1], target_.planePitch[2]};
@@ -101,6 +103,11 @@ public:
     }
 
 private:
+    const GpuDevice& waitDevice() const {
+        VISOR_TRACE_SCOPE("WaitDevice");
+        return *gpu_.get();
+    }
+
     struct PlaneSize {
         uint32_t width = 0, height = 0;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
@@ -161,12 +168,21 @@ void DecodeFrames(const GpuFuture& gpu, IDecoder& decoder, const std::optional<Y
     }
 }
 
+// Solo los píxeles, sin abrir el archivo ni leer su cabecera.
+bool DecodePixels(IDecoder& decoder, const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) {
+    VISOR_TRACE_SCOPE("DecodePixels", TraceLoggingUInt32(denominator, "denominator"));
+    return SafeDecode(decoder, target, denominator, stop);
+}
+
 // Archivo → decodificador → textura staging mapeada. Se ejecuta en un hilo de trabajo.
 DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, const std::stop_token& stop) {
     DecodeOutput out;
     out.path = job.path;
     out.kind = job.kind;
     out.hdrMode = hdrOutput;
+    VISOR_TRACE_SCOPE("Decode", TraceLoggingWideString(job.path.c_str() + job.path.find_last_of(L"\\/") + 1, "file"),
+                      TraceLoggingBoolean(job.kind == DecodeKind::Preview, "preview"),
+                      TraceLoggingBoolean(job.prefetch, "prefetch"), TraceLoggingInt32(job.priority, "priority"));
     const auto start = Clock::now();
     try {
         MappedFile file;
@@ -227,7 +243,8 @@ DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, con
                 } else {
                     DecodeTarget target{pyramid->base(), uint32_t(pyramid->pitch())};
                     target.section = pyramid->section();
-                    if (SafeDecode(*decoder, target, 1, stop) && !stop.stop_requested()) {
+                    if (DecodePixels(*decoder, target, 1, stop) && !stop.stop_requested()) {
+                        VISOR_TRACE_SCOPE("BuildLevels");
                         pyramid->buildLevels();
                         out.tiled = std::move(pyramid);
                     } else {
@@ -238,7 +255,7 @@ DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, con
                 DecodeFrames(gpu, *decoder, yuv, format, out, stop);
             } else {
                 FrameWriter writer(gpu, width, height, yuv, format);
-                if (writer.ok() && SafeDecode(*decoder, writer.target(), denominator, stop))
+                if (writer.ok() && DecodePixels(*decoder, writer.target(), denominator, stop))
                     out.frames.push_back(writer.take());
                 else
                     out.error = i18n::Text(i18n::S::DecodeFailed);
@@ -252,6 +269,11 @@ DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, con
         out.tiled.reset();
     }
     out.ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    VISOR_TRACE_MARK("DecodeResult", TraceLoggingWideString(job.path.c_str() + job.path.find_last_of(L"\\/") + 1, "file"),
+                     TraceLoggingWideString(out.info.format, "format"), TraceLoggingUInt32(out.info.width, "width"),
+                     TraceLoggingUInt32(out.info.height, "height"), TraceLoggingBoolean(out.kind == DecodeKind::Preview, "preview"),
+                     TraceLoggingBoolean(job.prefetch, "prefetch"), TraceLoggingBoolean(stop.stop_requested(), "cancelled"),
+                     TraceLoggingBoolean(!out.error.empty(), "failed"), TraceLoggingFloat64(out.ms, "ms"));
     return out;
 }
 
@@ -283,10 +305,11 @@ DecodeScheduler::~DecodeScheduler() {
     workers_.clear();
 }
 
-void DecodeScheduler::setJobs(std::vector<DecodeJob> jobs) {
+void DecodeScheduler::setJobs(std::vector<DecodeJob> jobs, const std::vector<std::wstring>& keepRunning) {
     std::lock_guard lock(mutex_);
     for (auto& running : running_) {
-        const bool wanted = std::ranges::any_of(jobs, [&](const DecodeJob& j) { return Same(running.path, running.kind, j); });
+        const bool wanted = std::ranges::any_of(jobs, [&](const DecodeJob& j) { return Same(running.path, running.kind, j); }) ||
+                            std::ranges::find(keepRunning, running.path) != keepRunning.end();
         if (!wanted)
             running.stop.request_stop();
     }
@@ -298,6 +321,11 @@ void DecodeScheduler::setJobs(std::vector<DecodeJob> jobs) {
     });
     queue_ = std::move(jobs);
     wake_.notify_all();
+}
+
+bool DecodeScheduler::hasResults() {
+    std::lock_guard lock(mutex_);
+    return !results_.empty();
 }
 
 bool DecodeScheduler::idle() {

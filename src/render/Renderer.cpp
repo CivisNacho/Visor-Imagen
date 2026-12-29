@@ -1,5 +1,6 @@
 #include "render/Renderer.h"
 
+#include "app/Trace.h"
 #include "decode/ColorManager.h"
 #include "render/GpuImage.h"
 #include "render/YuvConverter.h"
@@ -223,7 +224,8 @@ void Renderer::setDpi(UINT dpi) {
     textFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
-void Renderer::warmUp(D2D1_COLOR_F background) {
+void Renderer::warmUp(D2D1_COLOR_F background, const std::function<bool()>& stop) {
+    VISOR_TRACE_SCOPE("WarmUp");
     auto* dc = gpu_.dc();
     const auto pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
     const auto sourceProps = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, pixelFormat);
@@ -238,6 +240,8 @@ void Renderer::warmUp(D2D1_COLOR_F background) {
         auto guard = gpu_.lock();
         yuvOutput = gpu_.yuvConverter().warmUp(gpu_.context());
     }
+    if (stop())
+        return;
     if (yuvOutput)
         dc->CreateBitmapFromDxgiSurface(yuvOutput.query<IDXGISurface>().get(), &sourceProps, converted.put());
 
@@ -256,6 +260,8 @@ void Renderer::warmUp(D2D1_COLOR_F background) {
     dc->DrawBitmap(source.get(), &dest, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr, nullptr);
     dc->EndDraw();
     dc->SetTarget(nullptr);
+    if (stop())
+        return;
 
     Scene empty;
     empty.background = background;
@@ -265,6 +271,7 @@ void Renderer::warmUp(D2D1_COLOR_F background) {
 void Renderer::waitFrame() {
     if (frameReady_)
         return;
+    VISOR_TRACE_SCOPE("WaitCompositor");
     const HANDLE handle = frameLatency_.get();
     // Mismo tope que en render(): con la ventana oculta el compositor no libera huecos.
     if (MsgWaitForMultipleObjectsEx(1, &handle, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE) != WAIT_OBJECT_0 + 1)
@@ -272,23 +279,30 @@ void Renderer::waitFrame() {
 }
 
 bool Renderer::render(const Scene& scene) {
+    VISOR_TRACE_SCOPE("Frame");
     using Clock = std::chrono::steady_clock;
     const auto waitStart = Clock::now();
     // Tope de espera: si el compositor no consume frames (ventana oculta), no se congela la UI.
-    if (!frameReady_)
+    if (!frameReady_) {
+        VISOR_TRACE_SCOPE("WaitCompositor");
         WaitForSingleObjectEx(frameLatency_.get(), 100, TRUE);
+    }
     frameReady_ = false;
     const auto drawStart = Clock::now();
     lastWaitMs = std::chrono::duration<double, std::milli>(drawStart - waitStart).count();
     auto* dc = gpu_.dc();
     dc->SetTarget(composited() ? sceneBitmap_.get() : target_.get());
-    dc->BeginDraw();
-    draw(scene);
-    if (FAILED(dc->EndDraw()))
-        return false;
+    {
+        VISOR_TRACE_SCOPE("DrawScene");
+        dc->BeginDraw();
+        draw(scene);
+        if (FAILED(dc->EndDraw()))
+            return false;
+    }
     const auto presentStart = Clock::now();
     HRESULT hr;
     {
+        VISOR_TRACE_SCOPE("Present");
         // Present usa el contexto inmediato: se serializa con los Map del hilo de carga.
         auto guard = gpu_.lock();
         if (composited())

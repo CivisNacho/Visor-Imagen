@@ -1,5 +1,6 @@
 #include "app/App.h"
 #include "app/Registration.h"
+#include "app/Trace.h"
 #include "i18n/Strings.h"
 
 #include <appmodel.h>
@@ -16,6 +17,8 @@ static bool IsPackaged() {
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
+    VISOR_TRACE_SESSION();
+    VISOR_TRACE_MARK("ProcessMain");
     auto com = wil::CoInitializeEx(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
     int argc = 0;

@@ -144,6 +144,31 @@ termina el prefetch, el paso a la siguiente imagen. Escribe los tiempos en stdou
 cmd /c "build\x64\Release\Visor.exe --bench imagen.jpg | more"
 ```
 
+## Perfilado
+
+El preset `x64-profile` compila lo mismo que Release (optimizado, con LTCG) más los símbolos (`.pdb`) y los
+marcadores ETW de cada fase (`src/app/Trace.h`): abrir, decodificar, subir, dibujar, presentar, y las llamadas al
+proceso aislado. En las demás compilaciones los marcadores no generan código. Usa las dependencias de `build/x64`.
+
+```bash
+cmake --preset x64-profile
+```
+
+```bash
+cmake --build --preset x64-profile
+```
+
+`tools/perfil.ps1` graba una traza por escenario (`arranque`, `formatos`, `rafaga`, `memoria` y, si se pide,
+`manual`) en `build/perfil/<fecha>`, con un resumen de la duración de cada fase. Exige una consola de
+administrador; las trazas se abren con Windows Performance Analyzer (Windows ADK).
+
+```powershell
+.\tools\perfil.ps1 -Carpeta D:\Ilustraciones
+```
+
+Con `-SoloMarcadores` graba únicamente las fases, sin administrador ni WPA (el usuario debe pertenecer al grupo
+«Usuarios del registro de rendimiento»). `-Resumen archivo.etl` repite el resumen de una traza `.marcas.etl`.
+
 ## Fuzzing
 
 Fuzzers con libFuzzer y AddressSanitizer de MSVC para el parser PSD y el lector EXIF:

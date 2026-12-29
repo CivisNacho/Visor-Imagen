@@ -153,8 +153,9 @@ private:
     int progressiveFrames_ = 0;
     std::chrono::steady_clock::time_point progressiveStart_;
     int benchPhase_ = 0;
-    bool cacheIdle_ = false;
-    bool releasePending_ = false;  // memoria por liberar en cuanto el visor no tenga nada que hacer  // caché vaciada tras kIdleCacheMs en la misma imagen: sin precarga
+    bool cacheIdle_ = false;       // caché vaciada tras kIdleCacheMs en la misma imagen: sin precarga
+    bool releasePending_ = false;  // memoria por liberar en cuanto el visor no tenga nada que hacer
+    bool navigationHeld_ = false;  // tecla de navegación pulsada (WM_KEYDOWN … WM_KEYUP): no se libera memoria
     std::vector<std::wstring> prefetch_;  // vecinas pedidas en la última planificación (--bench espera a que lleguen)
     int burstLeft_ = 0;
     UINT burstMs_ = 33;
