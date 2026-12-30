@@ -150,15 +150,25 @@ std::wstring FormatDateTime(const SYSTEMTIME& time) {
     return std::wstring(date) + L" " + clock;
 }
 
-// Color de énfasis de Windows en su variante clara, la que usan los controles sobre fondo oscuro (segunda entrada
-// de la paleta, en RGBA). Sin paleta, el azul claro por defecto.
-UINT32 AccentColor() {
+// Modo de las aplicaciones en Configuración > Personalización > Colores. Sin el valor, Windows es claro.
+bool LightMode() {
+    DWORD light = 1, size = sizeof(light);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme",
+                 RRF_RT_REG_DWORD, nullptr, &light, &size);
+    return light != 0;
+}
+
+// Color de énfasis de Windows, en la variante que usan los controles: clara sobre fondo oscuro (segunda entrada de
+// la paleta, en RGBA) y oscura sobre fondo claro (quinta). Sin paleta, el azul por defecto.
+UINT32 AccentColor(bool light) {
     BYTE palette[32]{};
     DWORD size = sizeof(palette);
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent", L"AccentPalette",
-                     RRF_RT_REG_BINARY, nullptr, palette, &size) == ERROR_SUCCESS && size >= 8)
-        return (UINT32(palette[4]) << 16) | (UINT32(palette[5]) << 8) | palette[6];
-    return 0x60CDFF;
+                     RRF_RT_REG_BINARY, nullptr, palette, &size) == ERROR_SUCCESS && size == sizeof(palette)) {
+        const BYTE* color = palette + (light ? 16 : 4);
+        return (UINT32(color[0]) << 16) | (UINT32(color[1]) << 8) | color[2];
+    }
+    return light ? 0x005FB8 : 0x60CDFF;
 }
 
 // Reloj de la interfaz, en segundos.
@@ -205,6 +215,10 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
             showUi_ = showHelp_ = true;
         } else if (args[i] == L"--show-fullscreen") {
             showUi_ = dumpFullscreen_ = true;  // --dump con la interfaz de pantalla completa (sin cambiar la ventana)
+        } else if (args[i] == L"--theme" && i + 1 < args.size()) {
+            forcedLight_ = args[++i] == L"light";  // pruebas: sin mirar el modo de Windows
+        } else if (args[i] == L"--theme-switch") {
+            themeSwitch_ = true;  // --dump tras cambiar al otro tema con la ventana ya dibujada, como si lo hiciera Windows
         } else if (args[i] == L"--hover" && i + 2 < args.size()) {
             // --dump con el puntero en (x, y) píxeles: resaltados, etiquetas y botones laterales.
             showUi_ = true;
@@ -243,6 +257,7 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
         VISOR_TRACE_SCOPE("CreateD3D");
         return GpuDevice::CreateD3D11(dedicated);
     });
+    applyTheme();  // antes de crear la ventana: que no nazca con el otro tema
     window_.create(instance, this);
     mark("window");
     // Los botones de la app en la barra de título reciben clics; el resto de la barra arrastra la ventana.
@@ -257,7 +272,6 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
     overlay_.setDpi(GetDpiForWindow(window_.hwnd()));
-    overlay_.setAccent(AccentColor());
     overlay_.setPinned(showUi_);
     if (showInfo_)
         overlay_.toggleInfo();
@@ -1476,6 +1490,7 @@ Scene App::makeScene(double now) const {
     if (!currentPath_.empty())
         scene.message = message_;
     scene.background = background();
+    scene.light = light_;
     return scene;
 }
 
@@ -1514,7 +1529,14 @@ void App::onAnimationTick() {
 
 D2D1_COLOR_F App::background() const {
     // Transparente sobre Mica; sólido en pantalla completa o en Windows 10.
-    return window_.hasBackdrop() && !window_.isFullscreen() && !dumpFullscreen_ ? D2D1::ColorF(0, 0.0f) : D2D1::ColorF(0x202020);
+    return window_.hasBackdrop() && !window_.isFullscreen() && !dumpFullscreen_ ? D2D1::ColorF(0, 0.0f)
+                                                                                    : D2D1::ColorF(light_ ? 0xF3F3F3 : 0x202020);
+}
+
+void App::applyTheme() {
+    light_ = forcedLight_.value_or(LightMode());
+    window_.setDark(!light_);
+    overlay_.setTheme(light_, AccentColor(light_));
 }
 
 void App::viewChanged(bool now) {
@@ -1702,6 +1724,10 @@ void App::benchStep() {
             }
             benchDetail_ += std::format("ui_frames={} draw_avg={:.3f} draw_max={:.3f}; ", uiFrames_, total / uiFrames_, worst);
         }
+        if (themeSwitch_) {
+            forcedLight_ = !light_;
+            SendMessageW(window_.hwnd(), WM_SETTINGCHANGE, 0, LPARAM(L"ImmersiveColorSet"));
+        }
         prepareOverlay(Now());
         Scene scene = makeScene(Now());
         scene.allTiles = true;
@@ -1789,7 +1815,7 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_SETTINGCHANGE:
     case WM_DWMCOLORIZATIONCOLORCHANGED:
-        overlay_.setAccent(AccentColor());  // el usuario cambió el color de énfasis de Windows
+        applyTheme();  // el usuario cambió el modo o el color de énfasis de Windows
         invalidate();
         break;
 

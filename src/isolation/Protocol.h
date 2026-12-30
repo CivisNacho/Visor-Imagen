@@ -35,5 +35,5 @@ struct HostReply {
     HostFormat format = HostFormat::Unknown;
     uint8_t hasAlpha = 0, orientation = 1, hdr = 0, hdrOutput = 0;  // hdrOutput: admite Rgba16F
     float peakNits = 0;
-    uint8_t vector = 0, paper = 0;
+    uint8_t vector = 0, paperOnDark = 0, paperOnLight = 0;
 };

@@ -27,6 +27,22 @@ struct InfoModel {
     bool exifRead = false;               // sin datos de cámara tras leerla: se dice en vez de dejar el hueco
 };
 
+// Colores de la interfaz. Los rellenos, bordes y textos son `text` con distintas opacidades, salvo los que se indican.
+// Por defecto, el tema oscuro; Overlay::setTheme pone el claro.
+struct UiTheme {
+    UINT32 accent = 0x60CDFF;    // color de énfasis de Windows, en la variante que contrasta con el fondo
+    UINT32 onAccent = 0x000000; // texto sobre el color de énfasis
+    UINT32 text = 0xFFFFFF;
+    UINT32 surface = 0x2C2C2C;  // superficies elevadas (etiquetas, avisos, ayuda, botones laterales)
+    UINT32 card = 0xFFFFFF;     // tarjetas del panel, translúcidas sobre el fondo de la ventana
+    float cardFill = 0.05f, cardStroke = 0.075f;
+    UINT32 thumb = 0x454545;    // círculo exterior del tirador del zoom
+    float track = 0.30f;        // pista del control de zoom
+    UINT32 scrim = 0x000000;    // degradado de las barras en pantalla completa
+    float veil = 0.45f;         // velo negro bajo la ayuda
+    float tint = 1.0f, shadow = 1.0f;  // intensidad de los resaltados y de las sombras
+};
+
 // Lo que la interfaz muestra, recalculado por App en cada fotograma.
 struct OverlayModel {
     bool hasImage = false;  // false: estado vacío (icono, indicación y botón de abrir)
@@ -56,7 +72,7 @@ public:
     // empiezan minimizar/maximizar/cerrar). height = 0: pantalla completa, barra flotante que se oculta.
     void setTitleBar(float height, float buttonsLeft, float inset);
     void setActive(bool active) { active_ = active; }
-    void setAccent(UINT32 rgb) { accent_ = rgb; }  // color de énfasis de Windows (variante clara)
+    void setTheme(bool light, UINT32 accent);
     // Donde empieza la zona de la imagen (bajo la barra de título).
     // Ancho de la zona de la imagen: el panel de información, al abrirse, le quita su espacio.
     float contentWidth() const;
@@ -161,7 +177,7 @@ private:
     bool titleBar_ = false, active_ = true;
     float titleHeight_ = 0, captionLeft_ = 0, titleInset_ = 0;
     bool infoVisible_ = false, helpVisible_ = false, pinned_ = false;
-    UINT32 accent_ = 0x60CDFF;
+    UiTheme theme_;
     double lastMove_ = -100;
     bool mouseInside_ = false;
     D2D1_POINT_2F mouse_{-1, -1};

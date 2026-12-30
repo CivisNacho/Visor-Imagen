@@ -120,8 +120,8 @@ los píxeles rehecho según la especificación y comparado con Chromium.
 
 Se dibuja entero al tamaño de la pantalla y, en cuanto se elige otro zoom, la zona visible otra vez a la
 escala exacta (`DecodeKind::Detail`), así que se ve nítido hasta el 6400 %. Mientras llega se ve lo que había, ampliado. Al
-ajustar llena la ventana aunque su tamaño natural sea pequeño. Si el dibujo es oscuro sobre transparente se pone una hoja
-blanca debajo: en el fondo oscuro del visor no se vería.
+ajustar llena la ventana aunque su tamaño natural sea pequeño. Si el dibujo no se vería en el
+fondo del visor se le pone una hoja debajo: blanca a los oscuros en el tema oscuro, y oscura a los claros en el tema claro.
 
 No se admiten: animaciones y scripts (se ve el dibujo fijo), archivos externos enlazados (solo imágenes incluidas en el
 propio SVG), las funciones de filtro de CSS (`filter: drop-shadow(...)`), `mix-blend-mode` ni las variables CSS definidas en
@@ -166,6 +166,9 @@ Las imágenes vecinas (±2) se precargan en VRAM: pasar a la siguiente cuesta un
 | `Supr` | Enviar a la papelera (recuperable; Ctrl+Z en el Explorador lo deshace) |
 
 ### Interfaz
+
+Sigue el modo claro u oscuro de las aplicaciones de Windows, también a pantalla completa, y cambia al momento si se
+cambia en Configuración. Los colores de cada tema están en `UiTheme` (`src/ui/Overlay.h`).
 
 La barra de título es propia: sobre Mica muestra el nombre del archivo y, a la izquierda, los botones
 de girar, ajustar ↔ 100 % e información; minimizar, maximizar y cerrar siguen siendo los de Windows
@@ -231,10 +234,12 @@ Para ejecutarlos, la carpeta `VC\Tools\MSVC\<versión>\bin\Hostx64\x64` debe est
 
 ## Pruebas visuales
 
-Con `--zoom Z` (p. ej. `--zoom 1` para el 100 %) el volcado se hace con ese zoom, centrado y con
-todos los tiles visibles subidos. `--show-ui`, `--show-info` y `--show-help` muestran la interfaz,
-el panel de información o los atajos. Con `--progressive` los tiles los sube el bucle normal de la
-aplicación (8 por fotograma) y el volcado se hace al terminar, indicando cuántos fotogramas hicieron falta.
+Con `--zoom Z` (p. ej. `--zoom 1` para el 100 %) el volcado se hace con ese zoom, centrado y con todos los
+tiles visibles subidos. `--show-ui`, `--show-info` y `--show-help` muestran la interfaz, el panel de
+información o los atajos. `--theme light` y `--theme dark` fijan el tema, y `--theme-switch` cambia al otro
+antes del volcado, con la ventana ya dibujada (con `--ui-frames 1`, también la interfaz). Con `--progressive`
+los tiles los sube el bucle normal de la aplicación (8 por fotograma) y el volcado se hace al terminar,
+indicando cuántos fotogramas hicieron falta.
 
 `--hdr` simula una pantalla HDR (blanco SDR de 200 nits y pico de 600, o el de `--display-peak N`):
 el volcado muestra la salida recortada en el blanco SDR y el informe da el pico en nits. `--icc perfil.icc`

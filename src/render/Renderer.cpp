@@ -66,7 +66,7 @@ Renderer::Renderer(GpuDevice& gpu, HWND hwnd, UINT width, UINT height)
     THROW_IF_FAILED(compositionTarget_->SetRoot(visual_.get()));
     THROW_IF_FAILED(dcomp->Commit());
 
-    THROW_IF_FAILED(gpu_.dc()->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.75f), textBrush_.put()));
+    THROW_IF_FAILED(gpu_.dc()->CreateSolidColorBrush(D2D1::ColorF(0xFFFFFF, 0.75f), textBrush_.put()));
 
     auto* d3d = gpu_.d3d();
     THROW_IF_FAILED(d3d->CreateVertexShader(kYuvVs, sizeof(kYuvVs), nullptr, outputVs_.put()));
@@ -447,10 +447,10 @@ void Renderer::draw(const Scene& scene) {
     // imagen: solo las franjas que lo rodean.
     const auto drawImage = [&](const GpuImage* image, size_t frame, const Detail* detail, float zoom, float opacity) {
         const auto whole = bounds(image);
-        if (image->info().paper) {
-            wil::com_ptr<ID2D1SolidColorBrush> white;
-            if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White, opacity), white.put())))
-                dc->FillRectangle(whole, white.get());
+        if (scene.light ? image->info().paperOnLight : image->info().paperOnDark) {
+            wil::com_ptr<ID2D1SolidColorBrush> paper;
+            if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(scene.light ? 0x202020 : 0xFFFFFF, opacity), paper.put())))
+                dc->FillRectangle(whole, paper.get());
         }
         ID2D1Bitmap1* bitmap = image->levelFor(zoom, frame);
         const auto mode = modeFor(image, zoom);
@@ -526,6 +526,7 @@ void Renderer::draw(const Scene& scene) {
     }
 
     if (!scene.message.empty()) {
+        textBrush_->SetColor(scene.light ? D2D1::ColorF(0x000000, 0.75f) : D2D1::ColorF(0xFFFFFF, 0.75f));
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
         dc->DrawText(scene.message.data(), UINT32(scene.message.size()), textFormat_.get(),
                      D2D1::RectF(0.0f, scene.top, scene.right > 0 ? scene.right : float(width_), float(height_) - scene.bottom),

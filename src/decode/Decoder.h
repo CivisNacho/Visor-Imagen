@@ -16,7 +16,9 @@ struct ImageInfo {
     bool hdr = false;         // PQ/HLG: tone-mapping a SDR, o en FP16 en una pantalla HDR
     float peakNits = 0;       // HDR: luminancia máxima del contenido (CLLI o supuesta)
     bool vector = false;      // SVG: width×height es su tamaño natural, y se dibuja a cualquier escala (decodeRegion)
-    bool paper = false;       // dibujo oscuro sobre transparente: en el fondo oscuro del visor no se vería; va sobre blanco
+    // Dibujo sobre transparente que no se vería en el fondo del visor: lo oscuro en el tema oscuro (va sobre una hoja
+    // blanca) y lo claro en el tema claro (va sobre una oscura).
+    bool paperOnDark = false, paperOnLight = false;
     const wchar_t* format = L"";
 };
 

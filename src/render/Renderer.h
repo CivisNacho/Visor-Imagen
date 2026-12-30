@@ -29,6 +29,7 @@ struct Scene {
     float zoom = 1.0f;
     const Detail* detail = nullptr;
     D2D1_COLOR_F background{};
+    bool light = false;     // tema claro: color del mensaje y de la hoja bajo los dibujos que no se verían
     std::wstring_view message;
     float top = 0;          // la imagen se dibuja por debajo de esta y (barra de título)
     float bottom = 0;       // … y por encima de height - bottom (barra inferior)

@@ -25,10 +25,6 @@ constexpr float kWide = 8192.0f;  // ancho de maquetación de las líneas sin aj
 constexpr float kPi = 3.14159265f;
 
 constexpr float kPanelGap = 4;  // del borde de la imagen a las tarjetas del panel (a la derecha, kMargin)
-constexpr float kCardFill = 0.05f, kCardStroke = 0.075f;  // tarjetas: blanco translúcido sobre el fondo de la ventana
-
-constexpr UINT32 kText = 0xFFFFFF;
-constexpr UINT32 kSurface = 0x2C2C2C;  // superficies elevadas (etiquetas, avisos, ayuda, botones laterales)
 
 float Approach(float value, float target, float step) {
     return target > value ? std::min(target, value + step) : std::max(target, value - step);
@@ -213,6 +209,24 @@ void Overlay::showToast(std::wstring text, double now) {
     toastUntil_ = now + kToastTime;
 }
 
+void Overlay::setTheme(bool light, UINT32 accent) {
+    theme_ = {};
+    if (light) {
+        // Sobre claro los mismos matices en negro pesan más: resaltados y sombras más suaves.
+        theme_.onAccent = 0xFFFFFF;
+        theme_.text = 0x000000;
+        theme_.surface = 0xFCFCFC;
+        theme_.cardFill = 0.70f;
+        theme_.thumb = 0xFFFFFF;
+        theme_.track = 0.45f;
+        theme_.scrim = 0xFFFFFF;
+        theme_.veil = 0.30f;
+        theme_.tint = theme_.shadow = 0.55f;
+    }
+    theme_.accent = accent;
+    scrim_.reset();  // lleva el color dentro
+}
+
 void Overlay::reset() {
     onMouseLeave();
     onRelease();
@@ -322,11 +336,11 @@ void Overlay::releaseDeviceResources() {
 
 void Overlay::ensureResources(ID2D1DeviceContext* dc, IDWriteFactory* dwrite) const {
     if (!brush_)
-        THROW_IF_FAILED(dc->CreateSolidColorBrush(D2D1::ColorF(kText), brush_.put()));
+        THROW_IF_FAILED(dc->CreateSolidColorBrush(D2D1::ColorF(theme_.text), brush_.put()));
     if (!scrim_) {
-        // Degradado de las barras flotantes: oscurece el borde de la imagen lo justo para leer encima.
+        // Degradado de las barras flotantes: oscurece (o aclara, en el tema claro) el borde de la imagen lo justo para leer encima.
         const D2D1_GRADIENT_STOP stops[] = {
-            {0.0f, D2D1::ColorF(0x000000, 0.72f)}, {0.42f, D2D1::ColorF(0x000000, 0.36f)}, {1.0f, D2D1::ColorF(0x000000, 0.0f)}};
+            {0.0f, D2D1::ColorF(theme_.scrim, 0.72f)}, {0.42f, D2D1::ColorF(theme_.scrim, 0.36f)}, {1.0f, D2D1::ColorF(theme_.scrim, 0.0f)}};
         wil::com_ptr<ID2D1GradientStopCollection> collection;
         THROW_IF_FAILED(dc->CreateGradientStopCollection(stops, UINT32(std::size(stops)), collection.put()));
         THROW_IF_FAILED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0, 0}, {0, 1}), collection.get(),
@@ -397,7 +411,7 @@ void Overlay::stroke(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float radi
 // Sombra suave y barata: anillos concéntricos cada vez más tenues, algo caídos. Sin efectos ni texturas intermedias.
 void Overlay::shadow(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float radius, float alpha) const {
     constexpr int kLayers = 6;
-    brush_->SetColor(D2D1::ColorF(0x000000, alpha / kLayers));
+    brush_->SetColor(D2D1::ColorF(0x000000, theme_.shadow * alpha / kLayers));
     for (int i = 1; i <= kLayers; ++i) {
         const float grow = px(1.6f) * float(i);
         dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rect.left - grow, rect.top - grow + px(3), rect.right + grow,
@@ -409,8 +423,8 @@ void Overlay::shadow(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float radi
 
 void Overlay::surface(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, float radius, float alpha, float shadowAlpha) const {
     shadow(dc, rect, radius, shadowAlpha * alpha);
-    fill(dc, rect, radius, kSurface, 0.97f * alpha);
-    stroke(dc, rect, radius, kText, 0.09f * alpha);
+    fill(dc, rect, radius, theme_.surface, 0.97f * alpha);
+    stroke(dc, rect, radius, theme_.text, 0.09f * alpha);
 }
 
 // Devuelve una referencia válida solo hasta la siguiente llamada (el vector puede crecer).
@@ -463,24 +477,24 @@ float Overlay::line(ID2D1DeviceContext* dc, std::wstring_view value, IDWriteText
 void Overlay::glyph(ID2D1DeviceContext* dc, const wchar_t* value, IDWriteTextFormat* format, const D2D1_RECT_F& rect,
                     float alpha, float scale) const {
     if (scale == 1.0f) {
-        text(dc, value, format, rect, kText, alpha);
+        text(dc, value, format, rect, theme_.text, alpha);
         return;
     }
     D2D1_MATRIX_3X2_F before;
     dc->GetTransform(&before);
     dc->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale, D2D1::Point2F((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2)) *
                      *D2D1::Matrix3x2F::ReinterpretBaseType(&before));
-    text(dc, value, format, rect, kText, alpha);
+    text(dc, value, format, rect, theme_.text, alpha);
     dc->SetTransform(before);
 }
 
-// Botón de icono sin fondo: se ilumina al pasar el ratón y se hunde (icono más pequeño y tenue) al pulsarlo.
+// Botón de icono sin fondo: se resalta al pasar el ratón y se hunde (icono más pequeño y tenue) al pulsarlo.
 void Overlay::iconButton(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, UiAction action, const wchar_t* value, float alpha,
                          float textAlpha) const {
     const float h = hover(action), p = press(action);
-    const float glow = 0.09f * h - 0.035f * p;
+    const float glow = theme_.tint * (0.09f * h - 0.035f * p);
     if (glow > 0.002f)
-        fill(dc, rect, px(6), kText, glow * alpha);
+        fill(dc, rect, px(6), theme_.text, glow * alpha);
     glyph(dc, value, iconFormat_.get(), rect, (0.86f + 0.10f * h) * (1 - 0.28f * p) * textAlpha, 1 - 0.10f * p);
 }
 
@@ -492,11 +506,11 @@ void Overlay::tooltip(ID2D1DeviceContext* dc, const wchar_t* label, const D2D1_R
     const float top = above ? anchor.top - px(8) - h + drift : anchor.bottom + px(8) - drift;
     const D2D1_RECT_F r = D2D1::RectF(left, top, left + w, top + h);
     surface(dc, r, px(5), alpha, 0.24f);
-    line(dc, label, smallFormat_.get(), r.left + px(10), r.top, r.bottom, kText, 0.95f * alpha);
+    line(dc, label, smallFormat_.get(), r.left + px(10), r.top, r.bottom, theme_.text, 0.95f * alpha);
 }
 
 // Panel de información, al estilo de Configuración de Windows 11: tarjetas agrupadas con un icono por fila.
-// No tiene fondo propio: como las barras, deja ver el de la ventana (Mica, o el negro de la pantalla completa), y
+// No tiene fondo propio: como las barras, deja ver el de la ventana (Mica, o el color liso de la pantalla completa), y
 // sus tarjetas son superficies translúcidas con borde fino, alineadas con el margen de los botones de las barras.
 // La imagen se recorta en su borde (Scene::right), así que nunca asoma por debajo.
 void Overlay::drawInfo(ID2D1DeviceContext* dc, const InfoModel& info) const {
@@ -514,7 +528,7 @@ void Overlay::drawInfo(ID2D1DeviceContext* dc, const InfoModel& info) const {
         if (!e.layout)
             return 0.0f;
         if (drawing) {
-            brush_->SetColor(D2D1::ColorF(kText, alpha * appear));
+            brush_->SetColor(D2D1::ColorF(theme_.text, alpha * appear));
             dc->DrawTextLayout(D2D1::Point2F(x, y), e.layout.get(), brush_.get());
         }
         return e.metrics.height;
@@ -525,17 +539,17 @@ void Overlay::drawInfo(ID2D1DeviceContext* dc, const InfoModel& info) const {
         const float bottom = content(top);
         drawing = true;
         const D2D1_RECT_F r = D2D1::RectF(left, top, right, bottom);
-        fill(dc, r, px(8), kText, kCardFill * appear);
-        stroke(dc, r, px(8), kText, kCardStroke * appear);
+        fill(dc, r, px(8), theme_.card, theme_.cardFill * appear);
+        stroke(dc, r, px(8), theme_.text, theme_.cardStroke * appear);
         return content(top);
     };
     const auto divider = [&](float y) {
         if (drawing)
-            fill(dc, D2D1::RectF(left + 1, y, right - 1, y + 1), 0, kText, kCardStroke * appear);
+            fill(dc, D2D1::RectF(left + 1, y, right - 1, y + 1), 0, theme_.text, theme_.cardStroke * appear);
     };
     const auto icon = [&](const wchar_t* value, float top, float h) {
         if (drawing)
-            text(dc, value, rowIconFormat_.get(), D2D1::RectF(left + px(14), top, left + px(40), top + h), kText, 0.85f * appear);
+            text(dc, value, rowIconFormat_.get(), D2D1::RectF(left + px(14), top, left + px(40), top + h), theme_.text, 0.85f * appear);
     };
     const float textLeft = left + px(52), textW = right - px(16) - textLeft;
     // Fila: icono a la izquierda; etiqueta tenue y valor debajo.
@@ -576,11 +590,11 @@ void Overlay::drawInfo(ID2D1DeviceContext* dc, const InfoModel& info) const {
     if (!camera && info.exifRead) {  // estado vacío: icono tenue y aviso, sin tarjeta
         y = caption(i18n::S::RowCamera, y);
         const float h = px(64);
-        brush_->SetColor(D2D1::ColorF(kText, 0.12f * appear));
+        brush_->SetColor(D2D1::ColorF(theme_.text, 0.12f * appear));
         const D2D1_RECT_F r = D2D1::RectF(left + 0.5f, y + 0.5f, right - 0.5f, y + h - 0.5f);
         dc->DrawRoundedRectangle(D2D1::RoundedRect(r, px(8), px(8)), brush_.get(), 1.0f, dashes_.get());
-        text(dc, L"", rowIconFormat_.get(), D2D1::RectF(left + px(14), y, left + px(40), y + h), kText, 0.45f * appear);
-        text(dc, i18n::Text(i18n::S::NoCamera), smallFormat_.get(), D2D1::RectF(textLeft, y, right - px(16), y + h), kText,
+        text(dc, L"", rowIconFormat_.get(), D2D1::RectF(left + px(14), y, left + px(40), y + h), theme_.text, 0.45f * appear);
+        text(dc, i18n::Text(i18n::S::NoCamera), smallFormat_.get(), D2D1::RectF(textLeft, y, right - px(16), y + h), theme_.text,
              0.55f * appear);
         y += h;
     }
@@ -608,9 +622,9 @@ void Overlay::drawInfo(ID2D1DeviceContext* dc, const InfoModel& info) const {
                     x += w + gap;
                     if (!drawing)
                         continue;
-                    fill(dc, r, chipH / 2, kText, 0.06f * appear);
-                    stroke(dc, r, chipH / 2, kText, 0.10f * appear);
-                    line(dc, chip, smallFormat_.get(), r.left + px(9), r.top, r.bottom, kText, 0.92f * appear);
+                    fill(dc, r, chipH / 2, theme_.text, 0.06f * theme_.tint * appear);
+                    stroke(dc, r, chipH / 2, theme_.text, 0.10f * appear);
+                    line(dc, chip, smallFormat_.get(), r.left + px(9), r.top, r.bottom, theme_.text, 0.92f * appear);
                 }
                 yy = cy + chipH + px(12);
             }
@@ -637,11 +651,11 @@ void Overlay::drawEmpty(ID2D1DeviceContext* dc) const {
     const bool roomy = bottom - top >= px(230);
     float y = (top + bottom) / 2 - (roomy ? px(92) : px(48));
     if (roomy) {
-        text(dc, L"", bigIconFormat_.get(), D2D1::RectF(cx - px(48), y, cx + px(48), y + px(72)), kText, 0.26f);
+        text(dc, L"", bigIconFormat_.get(), D2D1::RectF(cx - px(48), y, cx + px(48), y + px(72)), theme_.text, 0.26f);
         y += px(84);
     }
     const float hintW = std::min(width_ - px(32), px(520));
-    text(dc, i18n::Text(i18n::S::Hint), hintFormat_.get(), D2D1::RectF(cx - hintW / 2, y, cx + hintW / 2, y + px(44)), kText, 0.78f);
+    text(dc, i18n::Text(i18n::S::Hint), hintFormat_.get(), D2D1::RectF(cx - hintW / 2, y, cx + hintW / 2, y + px(44)), theme_.text, 0.78f);
     y += px(56);
 
     const wchar_t* label = i18n::Text(i18n::S::HelpOpen);
@@ -650,14 +664,14 @@ void Overlay::drawEmpty(ID2D1DeviceContext* dc) const {
     const D2D1_RECT_F r = D2D1::RectF(cx - w / 2, y, cx + w / 2, y + h);
     openRect_ = r;
     const float hot = hover(UiAction::Open), down = press(UiAction::Open);
-    fill(dc, r, px(5), accent_, 1.0f);
+    fill(dc, r, px(5), theme_.accent, 1.0f);
     if (hot > 0.002f)
-        fill(dc, r, px(5), kText, 0.14f * hot * (1 - down));
+        fill(dc, r, px(5), 0xFFFFFF, 0.14f * hot * (1 - down));
     if (down > 0.002f)
         fill(dc, r, px(5), 0x000000, 0.14f * down);
     const float ink = 0.92f - 0.25f * down;
-    text(dc, L"", rowIconFormat_.get(), D2D1::RectF(r.left + px(14), r.top, r.left + px(32), r.bottom), 0x000000, ink);
-    line(dc, label, buttonFormat_.get(), r.left + px(40), r.top, r.bottom, 0x000000, ink);
+    text(dc, L"", rowIconFormat_.get(), D2D1::RectF(r.left + px(14), r.top, r.left + px(32), r.bottom), theme_.onAccent, ink);
+    line(dc, label, buttonFormat_.get(), r.left + px(40), r.top, r.bottom, theme_.onAccent, ink);
 }
 
 namespace {
@@ -711,7 +725,7 @@ void Overlay::drawHelp(ID2D1DeviceContext* dc) const {
             helpKeys_.push_back(SplitKeys<KeyPiece>(i18n::Text(keys)));
     }
     const float v = helpAlpha_, e = EaseOut(v);
-    fill(dc, D2D1::RectF(0, 0, width_, height_), 0, 0x000000, 0.45f * v);
+    fill(dc, D2D1::RectF(0, 0, width_, height_), 0, 0x000000, theme_.veil * v);
 
     const float rowH = px(30), pad = px(24);
     const float cardW = px(480), cardH = px(62) + rowH * float(std::size(rows)) + px(14);
@@ -721,13 +735,13 @@ void Overlay::drawHelp(ID2D1DeviceContext* dc) const {
     dc->SetTransform(D2D1::Matrix3x2F::Scale(zoom, zoom, D2D1::Point2F(width_ / 2, height_ / 2)));
     const D2D1_RECT_F card = D2D1::RectF((width_ - cardW) / 2, (height_ - cardH) / 2, (width_ + cardW) / 2, (height_ + cardH) / 2);
     surface(dc, card, px(10), v, 0.45f);
-    line(dc, i18n::Text(S::HelpTitle), headFormat_.get(), card.left + pad, card.top + px(12), card.top + px(56), kText, 0.96f * v);
+    line(dc, i18n::Text(S::HelpTitle), headFormat_.get(), card.left + pad, card.top + px(12), card.top + px(56), theme_.text, 0.96f * v);
 
     const float chipH = px(22), gap = px(6);
     float y = card.top + px(62);
     for (size_t i = 0; i < std::size(rows); ++i, y += rowH) {
         if (i > 0)
-            fill(dc, D2D1::RectF(card.left + pad, y, card.right - pad, y + 1), 0, kText, 0.05f * v);
+            fill(dc, D2D1::RectF(card.left + pad, y, card.right - pad, y + 1), 0, theme_.text, 0.05f * v);
         const auto& pieces = helpKeys_[i];
         const auto pieceWidth = [&](const KeyPiece& piece) {
             const float w = lineWidth(piece.text, smallFormat_.get(), chipH);
@@ -737,18 +751,18 @@ void Overlay::drawHelp(ID2D1DeviceContext* dc) const {
         for (const KeyPiece& piece : pieces)
             total += pieceWidth(piece) + gap;
         float x = card.right - pad - (total - gap);
-        text(dc, i18n::Text(rows[i].second), bodyFormat_.get(), D2D1::RectF(card.left + pad, y, x - px(12), y + rowH), kText, 0.92f * v);
+        text(dc, i18n::Text(rows[i].second), bodyFormat_.get(), D2D1::RectF(card.left + pad, y, x - px(12), y + rowH), theme_.text, 0.92f * v);
         const float top = y + (rowH - chipH) / 2;
         for (const KeyPiece& piece : pieces) {
             const float w = pieceWidth(piece);
             if (piece.key) {
                 const D2D1_RECT_F r = D2D1::RectF(x, top, x + w, top + chipH);
-                fill(dc, r, px(4), kText, 0.07f * v);
-                stroke(dc, r, px(4), kText, 0.11f * v);
+                fill(dc, r, px(4), theme_.text, 0.07f * theme_.tint * v);
+                stroke(dc, r, px(4), theme_.text, 0.11f * v);
                 const float textW = lineWidth(piece.text, smallFormat_.get(), chipH);
-                line(dc, piece.text, smallFormat_.get(), x + (w - textW) / 2, top, top + chipH, kText, 0.95f * v);
+                line(dc, piece.text, smallFormat_.get(), x + (w - textW) / 2, top, top + chipH, theme_.text, 0.95f * v);
             } else {
-                line(dc, piece.text, smallFormat_.get(), x, top, top + chipH, kText, 0.45f * v);
+                line(dc, piece.text, smallFormat_.get(), x, top, top + chipH, theme_.text, 0.45f * v);
             }
             x += w + gap;
         }
@@ -770,7 +784,7 @@ void Overlay::draw(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Overlay
         const float w = width_ * (0.12f + 0.26f * std::sin(t * kPi));
         const float x = -w + (width_ + w) * (t * t * (3 - 2 * t));
         const float y = titleBar_ ? titleHeight_ : 0;
-        fill(dc, D2D1::RectF(std::max(0.0f, x), y, std::min(width_, x + w), y + px(2.5f)), 0, accent_,
+        fill(dc, D2D1::RectF(std::max(0.0f, x), y, std::min(width_, x + w), y + px(2.5f)), 0, theme_.accent,
              0.95f * std::min(1.0f, age / 0.15f));
     }
 
@@ -791,11 +805,11 @@ void Overlay::draw(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Overlay
         r.left += dx;
         r.right += dx;
         shadow(dc, r, px(8), 0.22f * v);
-        fill(dc, r, px(8), kSurface, (0.82f + 0.14f * h) * v);
-        const float glow = 0.08f * h - 0.04f * p;
+        fill(dc, r, px(8), theme_.surface, (0.82f + 0.14f * h) * v);
+        const float glow = theme_.tint * (0.08f * h - 0.04f * p);
         if (glow > 0.002f)
-            fill(dc, r, px(8), kText, glow * v);
-        stroke(dc, r, px(8), kText, 0.10f * v);
+            fill(dc, r, px(8), theme_.text, glow * v);
+        stroke(dc, r, px(8), theme_.text, 0.10f * v);
         glyph(dc, side == 0 ? L"" : L"", iconFormat_.get(), r, (0.82f + 0.18f * h) * (1 - 0.28f * p) * v,
               1 - 0.12f * p);
     }
@@ -834,7 +848,7 @@ void Overlay::draw(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Overlay
                 if (e.layout) {
                     const float nameW = std::min(e.metrics.widthIncludingTrailingWhitespace, right - left);
                     const float nameLeft = std::clamp(areaW / 2 - nameW / 2, left, right - nameW);
-                    brush_->SetColor(D2D1::ColorF(kText, 0.96f * textAlpha));
+                    brush_->SetColor(D2D1::ColorF(theme_.text, 0.96f * textAlpha));
                     dc->DrawTextLayout(D2D1::Point2F(nameLeft, titleInset_), e.layout.get(), brush_.get());
                 }
             }
@@ -844,8 +858,8 @@ void Overlay::draw(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Overlay
             if (Buttons()[i].action == UiAction::Info && infoSlide_ > 0) {
                 // Panel abierto: el botón queda marcado, con una raya del color de énfasis debajo del icono.
                 const float open = infoOpen(), cx = (r.left + r.right) / 2;
-                fill(dc, r, px(6), kText, 0.05f * open * barAlpha);
-                fill(dc, D2D1::RectF(cx - px(8) * open, r.bottom - px(4.5f), cx + px(8) * open, r.bottom - px(2)), px(1.25f), accent_,
+                fill(dc, r, px(6), theme_.text, 0.05f * theme_.tint * open * barAlpha);
+                fill(dc, D2D1::RectF(cx - px(8) * open, r.bottom - px(4.5f), cx + px(8) * open, r.bottom - px(2)), px(1.25f), theme_.accent,
                      open * textAlpha);
             }
             iconButton(dc, r, Buttons()[i].action, Buttons()[i].glyph, barAlpha, textAlpha);
@@ -857,7 +871,7 @@ void Overlay::draw(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Overlay
             const D2D1_RECT_F fs = fullscreenRect();
             const float zoomW = lineWidth(model.zoom, smallFormat_.get(), footer.bottom - footer.top);
             const float zoomLeft = fs.left - px(8) - zoomW;
-            line(dc, model.zoom, smallFormat_.get(), zoomLeft, footer.top, footer.bottom, kText, 0.85f * textAlpha);
+            line(dc, model.zoom, smallFormat_.get(), zoomLeft, footer.top, footer.bottom, theme_.text, 0.85f * textAlpha);
 
             // Control de zoom (escala logarítmica): pista, tramo recorrido, marca del 100 % y tirador.
             const D2D1_RECT_F sl = zoomSliderRect();
@@ -868,22 +882,22 @@ void Overlay::draw(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Overlay
                 const float x0 = sl.left + half, x1 = sl.right - half;
                 const float tx = x0 + (x1 - x0) * std::clamp(model.zoomT, 0.0f, 1.0f);
                 const float sh = hover(UiAction::ZoomSlider), sp = press(UiAction::ZoomSlider);
-                fill(dc, D2D1::RectF(x0, cy - px(2), x1, cy + px(2)), px(2), kText, (0.30f + 0.08f * sh) * textAlpha);
-                fill(dc, D2D1::RectF(x0, cy - px(2), tx, cy + px(2)), px(2), accent_, textAlpha);
+                fill(dc, D2D1::RectF(x0, cy - px(2), x1, cy + px(2)), px(2), theme_.text, (theme_.track + 0.08f * sh) * textAlpha);
+                fill(dc, D2D1::RectF(x0, cy - px(2), tx, cy + px(2)), px(2), theme_.accent, textAlpha);
                 if (model.zoom100T >= 0 && model.zoom100T <= 1) {
                     const float mx = x0 + (x1 - x0) * model.zoom100T;
-                    fill(dc, D2D1::RectF(mx - 0.5f, cy - px(8), mx + 0.5f, cy - px(4.5f)), 0, kText, 0.5f * textAlpha);
+                    fill(dc, D2D1::RectF(mx - 0.5f, cy - px(8), mx + 0.5f, cy - px(4.5f)), 0, theme_.text, 0.5f * textAlpha);
                 }
                 // Tirador de Windows 11: círculo exterior y punto de acento que crece al pasar el ratón y se
                 // encoge al arrastrarlo.
                 const D2D1_RECT_F thumb = D2D1::RectF(tx - half, cy - half, tx + half, cy + half);
-                fill(dc, thumb, half, 0x454545, textAlpha);
-                stroke(dc, thumb, half, kText, 0.10f * textAlpha);
+                fill(dc, thumb, half, theme_.thumb, textAlpha);
+                stroke(dc, thumb, half, theme_.text, 0.10f * textAlpha);
                 const float dot = px(5.0f + 2.0f * sh - 2.5f * sp);
-                fill(dc, D2D1::RectF(tx - dot, cy - dot, tx + dot, cy + dot), dot, accent_, textAlpha);
+                fill(dc, D2D1::RectF(tx - dot, cy - dot, tx + dot, cy + dot), dot, theme_.accent, textAlpha);
             }
             text(dc, model.details, smallFormat_.get(),
-                 D2D1::RectF(px(kMargin) + px(4), footer.top, std::max(px(kMargin), detailsRight - px(16)), footer.bottom), kText,
+                 D2D1::RectF(px(kMargin) + px(4), footer.top, std::max(px(kMargin), detailsRight - px(16)), footer.bottom), theme_.text,
                  0.85f * textAlpha);
             iconButton(dc, fs, UiAction::Fullscreen, model.fullscreen ? L"" : L"", barAlpha, textAlpha);
         }
@@ -913,7 +927,7 @@ void Overlay::draw(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Overlay
         const float cx = contentWidth() / 2, bottom = height_ - contentBottom() - px(20) + (1 - in) * px(16);
         const D2D1_RECT_F pill = D2D1::RectF(cx - w / 2, bottom - h, cx + w / 2, bottom);
         surface(dc, pill, h / 2, alpha, 0.30f);
-        text(dc, toast_, bodyFormat_.get(), D2D1::RectF(pill.left + px(20), pill.top, pill.right - px(18), pill.bottom), kText,
+        text(dc, toast_, bodyFormat_.get(), D2D1::RectF(pill.left + px(20), pill.top, pill.right - px(18), pill.bottom), theme_.text,
              0.96f * alpha);
     }
 

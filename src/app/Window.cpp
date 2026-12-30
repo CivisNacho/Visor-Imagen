@@ -62,9 +62,15 @@ void Window::updateIcons(UINT dpi) {
     smallIcon_ = std::move(smallIcon);
 }
 
+void Window::setDark(bool dark) {
+    dark_ = dark;
+    const BOOL value = dark;
+    if (hwnd_)
+        DwmSetWindowAttribute(hwnd_, kDwmUseImmersiveDarkMode, &value, sizeof(value));
+}
+
 void Window::applyBackdrop() {
-    const BOOL dark = TRUE;
-    DwmSetWindowAttribute(hwnd_, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
+    setDark(dark_);
     const int backdrop = kBackdropMainWindow;
     // Falla en Windows 10: se usa un fondo sólido.
     backdrop_ = SUCCEEDED(DwmSetWindowAttribute(hwnd_, kDwmSystemBackdropType, &backdrop, sizeof(backdrop)));

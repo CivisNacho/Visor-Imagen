@@ -106,7 +106,8 @@ std::unique_ptr<Session> Open(HANDLE file, std::unique_ptr<Session> previous, Ho
     reply.hdrOutput = session->decoder->supportsHdrOutput();
     reply.peakNits = info.peakNits;
     reply.vector = info.vector;
-    reply.paper = info.paper;
+    reply.paperOnDark = info.paperOnDark;
+    reply.paperOnLight = info.paperOnLight;
     session->reply = reply;
     if (session->format == HostFormat::Svg)
         session->file.close();  // ya está leído entero: el programa que lo edita puede volver a guardarlo

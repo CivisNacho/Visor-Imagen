@@ -8,7 +8,7 @@
 
 class App;
 
-// Ventana Win32 con fondo Mica, modo oscuro y pantalla completa sin bordes. La barra de título es
+// Ventana Win32 con fondo Mica, modo claro u oscuro y pantalla completa sin bordes. La barra de título es
 // propia: la app dibuja en ella y Windows (DWM) sigue dibujando minimizar, maximizar y cerrar.
 class Window {
 public:
@@ -26,6 +26,8 @@ public:
     void toggleFullscreen();
     bool isFullscreen() const { return fullscreen_; }
     bool hasBackdrop() const { return backdrop_; }
+    // Mica y botones de sistema en oscuro o en claro. Antes o después de crear la ventana.
+    void setDark(bool dark);
     // Iconos de la ventana (barra de tareas, Alt+Tab, barra de título) al tamaño de ese DPI.
     void updateIcons(UINT dpi);
 
@@ -44,6 +46,7 @@ private:
     wil::unique_hicon bigIcon_, smallIcon_;
     bool fullscreen_ = false;
     bool backdrop_ = false;
+    bool dark_ = true;
     WINDOWPLACEMENT placement_{sizeof(WINDOWPLACEMENT)};
     std::function<bool(POINT)> interactive_;
 };

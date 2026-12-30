@@ -263,7 +263,8 @@ bool IsolatedDecoder::readInfo(ImageInfo& info) {
     info.hdr = reply.hdr;
     info.peakNits = reply.peakNits;
     info.vector = reply.vector;
-    info.paper = reply.paper;
+    info.paperOnDark = reply.paperOnDark;
+    info.paperOnLight = reply.paperOnLight;
     hdrOutput_ = reply.hdrOutput;
     switch (reply.format) {
     case HostFormat::Psd: info.format = L"PSD"; break;

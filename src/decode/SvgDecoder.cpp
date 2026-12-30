@@ -98,14 +98,14 @@ bool SvgDecoder::readInfo(ImageInfo& info) {
     info.height = height_;
     info.hasAlpha = true;
     info.vector = true;
-    info.paper = needsPaper();
+    choosePaper(info);
     info.format = L"SVG";
     return true;
 }
 
 // En SVG el color por defecto es el negro, y casi todos se dibujan pensando en una página blanca. Con una versión
-// diminuta se mira qué se pierde más: lo oscuro sobre el fondo del visor o lo claro sobre blanco.
-bool SvgDecoder::needsPaper() {
+// diminuta se mira, para cada tema, qué se pierde más: lo que no contrasta con el fondo del visor o con la hoja.
+void SvgDecoder::choosePaper(ImageInfo& info) {
     constexpr double kSide = 96;
     const double scale = kSide / std::max(width_, height_);
     VectorRegion region;
@@ -115,23 +115,30 @@ bool SvgDecoder::needsPaper() {
     region.scaleY = double(region.height) / height_;
     std::vector<uint8_t> pixels(size_t(region.width) * region.height * 4);
     if (!decodeRegion({pixels.data(), region.width * 4}, region, {}))
-        return false;
-    constexpr double kWindow = 0.014;  // luminancia de #202020
-    // Contraste (WCAG) con el que algo se distingue: sobre blanco basta menos, que un amarillo ahí es lo previsto.
-    constexpr double kVisibleOnWindow = 2, kVisibleOnWhite = 1.25;
-    double lostOnWindow = 0, lostOnWhite = 0;
+        return;
+    constexpr double kDark = 0.014, kLight = 0.896;  // luminancia de #202020 y #F3F3F3, los fondos del visor
+    // Contraste (WCAG) con el que algo se distingue: sobre lo claro basta menos, que un amarillo ahí es lo previsto.
+    constexpr double kVisibleOnDark = 2, kVisibleOnLight = 1.25;
+    const auto contrast = [](double a, double b) { return (std::max(a, b) + 0.05) / (std::min(a, b) + 0.05); };
+    double total = 0, lostOnDark = 0, lostOnLight = 0, lostOnWhite = 0;
     for (size_t i = 0; i < pixels.size(); i += 4) {
         const double alpha = pixels[i + 3];
         if (alpha == 0)
             continue;
+        total += alpha;
         const auto linear = [&](size_t channel) { return std::pow(pixels[i + channel] / alpha, 2.2); };
         const double light = 0.0722 * linear(0) + 0.7152 * linear(1) + 0.2126 * linear(2);
-        if ((std::max(light, kWindow) + 0.05) / (std::min(light, kWindow) + 0.05) < kVisibleOnWindow)
-            lostOnWindow += alpha;
-        else if (1.05 / (light + 0.05) < kVisibleOnWhite)
+        if (contrast(light, kDark) < kVisibleOnDark)
+            lostOnDark += alpha;
+        if (contrast(light, kLight) < kVisibleOnLight)
+            lostOnLight += alpha;
+        if (contrast(light, 1) < kVisibleOnLight)
             lostOnWhite += alpha;
     }
-    return lostOnWindow > lostOnWhite;
+    info.paperOnDark = lostOnDark > lostOnWhite;
+    // En el tema claro, solo lo pensado para fondo oscuro: casi todo claro y sin apenas trazos oscuros. Los detalles
+    // blancos dentro de un dibujo hecho para una página blanca no cuentan.
+    info.paperOnLight = lostOnLight > total / 2 && lostOnDark < lostOnLight * 0.05;
 }
 
 bool SvgDecoder::decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) {

@@ -85,6 +85,7 @@ private:
     void syncAnimation();
     void onAnimationTick();
     D2D1_COLOR_F background() const;
+    void applyTheme();  // modo claro u oscuro y color de énfasis de Windows
     void viewChanged(bool now = false);
     // Vuelve a consultar la pantalla (HDR, blanco SDR, perfil ICC) y adapta la salida si cambió.
     void refreshDisplay();
@@ -177,6 +178,9 @@ private:
     bool dumpProgressive_ = false;
     int uiFrames_ = 0;  // --ui-frames N
     bool dumpFullscreen_ = false;      // --show-fullscreen
+    std::optional<bool> forcedLight_;  // --theme light|dark
+    bool themeSwitch_ = false;         // --theme-switch
+    bool light_ = false;               // tema claro
     std::optional<POINT> dumpHover_;   // --hover X Y
     std::wstring dumpToast_;           // --toast texto
     int progressiveFrames_ = 0;

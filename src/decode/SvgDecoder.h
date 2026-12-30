@@ -38,7 +38,7 @@ public:
     bool decodeRegion(const DecodeTarget& target, const VectorRegion& region, const std::stop_token& stop) override;
 
 private:
-    bool needsPaper();
+    void choosePaper(ImageInfo& info);
 
     static bool IsGzip(std::span<const uint8_t> bytes) {
         return bytes.size() >= 18 && bytes[0] == 0x1F && bytes[1] == 0x8B && bytes[2] == 8;
