@@ -30,12 +30,13 @@ public:
         return HasSvgRoot(narrow);
     }
 
-    explicit SvgDecoder(std::span<const uint8_t> bytes);
+    SvgDecoder(std::span<const uint8_t> bytes, bool dark);
     ~SvgDecoder() override;
 
     bool readInfo(ImageInfo& info) override;
     bool decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) override;
     bool decodeRegion(const DecodeTarget& target, const VectorRegion& region, const std::stop_token& stop) override;
+    bool keepsMoving() const override { return moves_; }
 
 private:
     void choosePaper(ImageInfo& info);
@@ -79,4 +80,7 @@ private:
     std::unique_ptr<lunasvg::Document> document_;
     uint32_t width_ = 0, height_ = 0;
     double unitX_ = 1, unitY_ = 1;  // píxeles lógicos por unidad del documento
+    bool dark_ = false;
+    bool moves_ = false;
+    std::vector<VectorRegion::Click> clicks_;  // los que ya ha recibido el documento
 };

@@ -32,7 +32,7 @@ bool IsHeif(std::span<const uint8_t> b) {
 
 }  // namespace
 
-std::unique_ptr<IDecoder> CreateDecoder(std::span<const uint8_t> bytes, HANDLE file, const std::stop_token& stop) {
+std::unique_ptr<IDecoder> CreateDecoder(std::span<const uint8_t> bytes, HANDLE file, const std::stop_token& stop, bool dark) {
     if (JpegDecoder::Probe(bytes))
         return std::make_unique<JpegDecoder>(bytes);
     if (PngDecoder::Probe(bytes))
@@ -50,7 +50,7 @@ std::unique_ptr<IDecoder> CreateDecoder(std::span<const uint8_t> bytes, HANDLE f
     if (psd || IsHeif(bytes))
         return file ? std::make_unique<IsolatedDecoder>(file, psd, stop) : nullptr;
     if (SvgDecoder::Probe(bytes))
-        return file ? std::make_unique<IsolatedDecoder>(file, false, stop) : nullptr;
+        return file ? std::make_unique<IsolatedDecoder>(file, false, stop, dark) : nullptr;
     // Respaldo universal: TIFF, BMP, ICO, JPEG XR, DDS y los códecs instalados en el sistema.
     if (auto wic = WicDecoder::Create(bytes))
         return wic;

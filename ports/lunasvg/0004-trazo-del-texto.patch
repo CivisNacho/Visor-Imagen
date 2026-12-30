@@ -1,0 +1,133 @@
+diff --git a/source/graphics.cpp b/source/graphics.cpp
+index 1134708..963c332 100644
+--- a/source/graphics.cpp
++++ b/source/graphics.cpp
+@@ -574,19 +574,49 @@ void Canvas::fillText(const std::u32string_view& text, const Font& font, const P
+     plutovg_canvas_fill_text(m_canvas, text.data(), text.length(), PLUTOVG_TEXT_ENCODING_UTF32, origin.x, origin.y);
+ }
+ 
+-void Canvas::strokeText(const std::u32string_view& text, float strokeWidth, const Font& font, const Point& origin, const Transform& transform)
++// The outlines of the glyphs end where they start, but plutovg leaves them open: that corner would have caps, not a join.
++static void traverseClosedGlyph(void* closure, plutovg_path_command_t command, const plutovg_point_t* points, int)
+ {
++    auto path = static_cast<plutovg_path_t*>(closure);
++    switch(command) {
++    case PLUTOVG_PATH_COMMAND_MOVE_TO:
++        if(plutovg_path_get_elements(path, nullptr) > 0)
++            plutovg_path_close(path);
++        plutovg_path_move_to(path, points[0].x, points[0].y);
++        break;
++    case PLUTOVG_PATH_COMMAND_LINE_TO:
++        plutovg_path_line_to(path, points[0].x, points[0].y);
++        break;
++    case PLUTOVG_PATH_COMMAND_CUBIC_TO:
++        plutovg_path_cubic_to(path, points[0].x, points[0].y, points[1].x, points[1].y, points[2].x, points[2].y);
++        break;
++    case PLUTOVG_PATH_COMMAND_CLOSE:
++        plutovg_path_close(path);
++        break;
++    }
++}
++
++void Canvas::strokeText(const std::u32string_view& text, const StrokeData& strokeData, const Font& font, const Point& origin, const Transform& transform)
++{
++    if(font.face().isNull() || font.size() <= 0.f)
++        return;
+     plutovg_canvas_set_matrix(m_canvas, &m_translation);
+     plutovg_canvas_transform(m_canvas, &transform.matrix());
+-    plutovg_canvas_set_line_width(m_canvas, strokeWidth);
+-    plutovg_canvas_set_miter_limit(m_canvas, 4.f);
+-    plutovg_canvas_set_line_cap(m_canvas, PLUTOVG_LINE_CAP_BUTT);
+-    plutovg_canvas_set_line_join(m_canvas, PLUTOVG_LINE_JOIN_MITER);
+-    plutovg_canvas_set_dash_offset(m_canvas, 0.f);
+-    plutovg_canvas_set_dash_array(m_canvas, nullptr, 0);
++    plutovg_canvas_set_line_width(m_canvas, strokeData.lineWidth());
++    plutovg_canvas_set_miter_limit(m_canvas, strokeData.miterLimit());
++    plutovg_canvas_set_line_cap(m_canvas, static_cast<plutovg_line_cap_t>(strokeData.lineCap()));
++    plutovg_canvas_set_line_join(m_canvas, static_cast<plutovg_line_join_t>(strokeData.lineJoin()));
++    plutovg_canvas_set_dash_offset(m_canvas, strokeData.dashOffset());
++    plutovg_canvas_set_dash_array(m_canvas, strokeData.dashArray().data(), strokeData.dashArray().size());
+     plutovg_canvas_set_operator(m_canvas, PLUTOVG_OPERATOR_SRC_OVER);
+-    plutovg_canvas_set_font(m_canvas, font.face().get(), font.size());
+-    plutovg_canvas_stroke_text(m_canvas, text.data(), text.length(), PLUTOVG_TEXT_ENCODING_UTF32, origin.x, origin.y);
++    plutovg_path_t* path = plutovg_path_create();
++    auto x = origin.x;
++    for(auto codepoint : text)
++        x += plutovg_font_face_traverse_glyph_path(font.face().get(), font.size(), x, origin.y, codepoint, traverseClosedGlyph, path);
++    if(plutovg_path_get_elements(path, nullptr) > 0)
++        plutovg_path_close(path);
++    plutovg_canvas_stroke_path(m_canvas, path);
++    plutovg_path_destroy(path);
+ }
+ 
+ void Canvas::clipPath(const Path& path, FillRule clipRule, const Transform& transform)
+diff --git a/source/graphics.h b/source/graphics.h
+index 1749e3a..2983be4 100644
+--- a/source/graphics.h
++++ b/source/graphics.h
+@@ -522,7 +522,7 @@ public:
+     void strokePath(const Path& path, const StrokeData& strokeData, const Transform& transform);
+ 
+     void fillText(const std::u32string_view& text, const Font& font, const Point& origin, const Transform& transform);
+-    void strokeText(const std::u32string_view& text, float strokeWidth, const Font& font, const Point& origin, const Transform& transform);
++    void strokeText(const std::u32string_view& text, const StrokeData& strokeData, const Font& font, const Point& origin, const Transform& transform);
+ 
+     void clipPath(const Path& path, FillRule clipRule, const Transform& transform);
+     void clipRect(const Rect& rect, FillRule clipRule, const Transform& transform);
+diff --git a/source/svgtextelement.cpp b/source/svgtextelement.cpp
+index f62280b..34276f3 100644
+--- a/source/svgtextelement.cpp
++++ b/source/svgtextelement.cpp
+@@ -471,7 +471,7 @@ void SVGTextPositioningElement::layoutElement(const SVGLayoutState& state)
+     SVGGraphicsElement::layoutElement(state);
+ 
+     LengthContext lengthContext(this);
+-    m_stroke_width = lengthContext.valueForLength(state.stroke_width(), LengthDirection::Diagonal);
++    m_strokeData = getStrokeData(state);
+     m_letter_spacing = lengthContext.valueForLength(state.letter_spacing(), LengthDirection::Diagonal);
+     m_word_spacing = lengthContext.valueForLength(state.word_spacing(), LengthDirection::Diagonal);
+ 
+@@ -546,11 +546,10 @@ void SVGTextElement::render(SVGRenderState& state) const
+         } else {
+             const auto& fill = fragment.element->fill();
+             const auto& stroke = fragment.element->stroke();
+-            auto stroke_width = fragment.element->stroke_width();
+             if(fill.applyPaint(newState))
+                 newState->fillText(text, font, origin, transform);
+             if(stroke.applyPaint(newState)) {
+-                newState->strokeText(text, stroke_width, font, origin, transform);
++                newState->strokeText(text, fragment.element->strokeData(), font, origin, transform);
+             }
+         }
+     }
+@@ -567,7 +566,7 @@ Rect SVGTextElement::boundingBox(bool includeStroke) const
+         auto fragmentTranform = Transform::rotated(fragment.angle, fragment.x, fragment.y) * fragment.lengthAdjustTransform;
+         auto fragmentRect = Rect(fragment.x, fragment.y - font.ascent(), fragment.width, fragment.height);
+         if(includeStroke && stroke.isRenderable())
+-            fragmentRect.inflate(fragment.element->stroke_width() / 2.f);
++            fragmentRect.inflate(fragment.element->strokeData().lineWidth() / 2.f);
+         boundingBox.unite(fragmentTranform.mapRect(fragmentRect));
+     }
+ 
+diff --git a/source/svgtextelement.h b/source/svgtextelement.h
+index 71b0f11..9b04ecb 100644
+--- a/source/svgtextelement.h
++++ b/source/svgtextelement.h
+@@ -89,7 +89,7 @@ public:
+     bool isVerticalWritingMode() const { return m_writing_mode == WritingMode::Vertical; }
+     bool isUprightTextOrientation() const { return m_text_orientation == TextOrientation::Upright; }
+ 
+-    float stroke_width() const { return m_stroke_width; }
++    const StrokeData& strokeData() const { return m_strokeData; }
+     float letter_spacing() const { return m_letter_spacing; }
+     float word_spacing() const { return m_word_spacing; }
+     float baseline_offset() const { return m_baseline_offset; }
+@@ -116,7 +116,7 @@ private:
+     SVGPaintServer m_fill;
+     SVGPaintServer m_stroke;
+ 
+-    float m_stroke_width = 1.f;
++    StrokeData m_strokeData;
+     float m_letter_spacing = 0.f;
+     float m_word_spacing = 0.f;
+     float m_baseline_offset = 0.f;

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="620" font-family="Arial" font-size="24">
+<rect width="800" height="620" fill="white"/>
+<g fill="#024">
+<text x="10" y="30" style="text-shadow:2px 2px 3px red">Sombra roja</text>
+<text x="210" y="30" style="text-shadow:0 0 8px #08f, 3px 3px 0 #ccc">Dos sombras</text>
+<text x="410" y="30" style="text-shadow:3px 3px" fill="green" stroke="orange">Con currentColor</text>
+<text x="630" y="30" style="text-transform:uppercase">mayúsculas ß</text>
+<text x="10" y="80" style="text-transform:capitalize">cada palabra <tspan style="text-transform:lowercase">MENOS ESTAS</tspan></text>
+<text x="410" y="80" text-transform="uppercase">atributo</text>
+<text x="10" y="130" style="text-decoration:underline">gypsy jumping</text>
+<text x="210" y="130" style="text-decoration:underline;text-decoration-color:red">gypsy jumping</text>
+<text x="410" y="130" style="text-decoration:underline;text-decoration-style:dotted">gypsy jumping</text>
+<text x="610" y="130" style="text-decoration:underline;text-decoration-style:dashed">gypsy jumping</text>
+<text x="10" y="180" style="text-decoration:underline wavy red">gypsy jumping</text>
+<text x="210" y="180" style="text-decoration:underline double">gypsy jumping</text>
+<text x="410" y="180" style="text-decoration:underline;text-decoration-thickness:5px">gypsy jumping</text>
+<text x="610" y="180" style="text-decoration:underline;text-underline-offset:8px">gypsy jumping</text>
+<text x="10" y="230" style="text-decoration:underline;text-decoration-skip-ink:none">gypsy jumping</text>
+<text x="210" y="230" text-decoration="line-through" stroke="red">gypsy jumping</text>
+<text x="410" y="230" style="text-decoration:overline line-through 3px">gypsy jumping</text>
+<text x="610" y="230" text-decoration="underline" text-decoration-color="red">gypsy jumping</text>
+<text x="10" y="280" style="-webkit-text-stroke:2px red">Contorno</text>
+<text x="210" y="280" style="-webkit-text-fill-color:magenta">Relleno</text>
+<text x="410" y="280" style="text-emphasis:filled red">Énfasis</text>
+<text x="610" y="280" style="color:red;text-shadow:2px 2px 2px">Sombra color</text>
+<text x="10" y="330" style="font-variant:small-caps">Versalitas Abc</text>
+<text x="210" y="330" style="word-spacing:20px">pala bra s</text>
+<text x="410" y="330" style="letter-spacing:.3em;text-decoration:underline">espacio</text>
+<text x="610" y="330" style="text-shadow:2px 2px 2px red;opacity:.5">Media</text>
+<text x="10" y="390" font-size="40" style="paint-order:stroke;text-shadow:4px 4px 2px gray" stroke="gold" stroke-width="6">Borde</text>
+<text x="210" y="390" style="text-decoration:underline;text-decoration-thickness:from-font">de la fuente</text>
+<text x="410" y="390" style="text-decoration:underline;text-underline-position:under">debajo gyp</text>
+<text x="610" y="390" fill="none" stroke="navy" style="text-shadow:3px 3px red">Hueco</text>
+</g>
+<g fill="none" stroke="purple" stroke-width="3">
+<rect x="5" y="215" width="10" height="5" transform="translate(0 220) scale(8 4)" vector-effect="non-scaling-stroke"/>
+<path d="M0 0L20 5" transform="translate(150 440) scale(6 10)" style="vector-effect:non-scaling-stroke;stroke-dasharray:8 4"/>
+<circle r="5" transform="translate(350 470) scale(6 4) rotate(30)" vector-effect="non-scaling-stroke"/>
+<g transform="scale(2)"><path d="M220 220h40l-20 20z" vector-effect="non-scaling-stroke"/></g>
+</g>
+<svg x="600" y="430" width="150" height="80" viewBox="0 0 15 8"><rect x="1" y="1" width="12" height="5" fill="none" stroke="teal" stroke-width="3" vector-effect="non-scaling-stroke"/></svg>
+<text x="10" y="600" style="text-shadow:2px 2px 2px red;writing-mode:vertical-rl" transform="translate(740 -40)">Vert</text>
+</svg>

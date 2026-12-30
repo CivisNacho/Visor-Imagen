@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 160" font-family="Arial" font-size="24">
+  <!-- Arial no tiene estos caracteres: salen de otras fuentes de Windows. -->
+  <text x="10" y="35">漢字 かな 한글</text>
+  <text x="10" y="75">Ελληνικά Кириллица</text>
+  <text x="10" y="115">Sol ☀ y cara 😀</text>
+  <text x="270" y="15" writing-mode="tb">縦書き</text>
+</svg>

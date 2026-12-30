@@ -3,6 +3,17 @@
 # los píxeles rehecho según la especificación. Además no lee archivos externos: un dibujo solo usa lo que lleva dentro.
 # El segundo parche acepta los valores de reserva de las variables CSS, var(--color, #ccc), y otros prefijos que xlink:href.
 # El tercero corrige un bucle infinito con :first-of-type y :last-of-type, y que los comentarios XML se dibujasen como texto.
+# El cuarto da a los textos todo el estilo de su contorno (trazo discontinuo, uniones, remates) y cierra el de cada letra.
+# El quinto añade lo que usan los SVG de la web y de los programas de dibujo: <switch>, mix-blend-mode, transform y filter
+# de CSS, entidades, SVG dentro de SVG, texto en curvas y otras fuentes para los caracteres que falten en la pedida.
+# El sexto coloca el texto con HarfBuzz y SheenBidi (árabe, hebreo, escrituras de la India, emojis en color) y añade el HTML
+# de <foreignObject>, que es donde ponen sus textos Mermaid y draw.io, las animaciones (Document::setTime), la
+# función que lee las imágenes WebP y AVIF, las variables CSS que define el archivo y las formas de clip-path.
+# Completa además lo que faltaba en pinturas (context-fill, linearRGB, mask-mode), filtros de objetos girados, unidades de
+# la fuente y de la ventana, y texto: versalitas y ajustes de la fuente, vertical, curvas y efectos en parte de él.
+# Y las animaciones que empiezan al pulsar (Document::click), los colores según el tema, las máscaras con degradados, las
+# fuentes incluidas en el archivo, y las sombras y subrayados del texto.
+# También acota lo que un archivo malintencionado podía alargar sin fin.
 vcpkg_from_github(
   OUT_SOURCE_PATH SOURCE_PATH
   REPO sammycage/lunasvg
@@ -13,6 +24,9 @@ vcpkg_from_github(
     0001-filtros-svg.patch
     0002-variables-y-prefijos.patch
     0003-css-y-comentarios.patch
+    0004-trazo-del-texto.patch
+    0005-compatibilidad.patch
+    0006-textos-html-y-webp.patch
 )
 
 vcpkg_cmake_configure(

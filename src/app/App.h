@@ -84,6 +84,9 @@ private:
     void dropFade();
     void syncAnimation();
     void onAnimationTick();
+    void askNextFrame();
+    void showNextFrame();
+    void clickImage(POINT p);
     D2D1_COLOR_F background() const;
     void applyTheme();  // modo claro u oscuro y color de énfasis de Windows
     void viewChanged(bool now = false);
@@ -103,8 +106,8 @@ private:
     void releaseMemory(bool now = false);
     bool previewSuffices(const GpuImage& preview) const;
     bool displaySettled() const;
-    // Además, si es vectorial, nítida al zoom actual (pruebas).
-    bool displaySharp() const { return displaySettled() && !missingDetail(); }
+    // Además, si es vectorial, nítida al zoom actual y sin moverse (pruebas).
+    bool displaySharp() const { return displaySettled() && !playback_ && !missingDetail(); }
     SIZE screenSize() const;
     std::string memoryReport() const;
 
@@ -123,6 +126,21 @@ private:
     Detail detail_;                                        // vectorial: la zona visible, a la escala a la que se ve
     VectorRegion detailRegion_;                            // la que se pidió para detail_
     bool detailRequested_ = false;                         // hay otra en camino
+    // Vectorial animada: cada fotograma es un detalle dibujado para el instante en el que se va a ver.
+    struct Playback {
+        FrameTimer::Clock::time_point start;  // el segundo cero de la animación
+        FrameTimer::Clock::time_point asked;  // cuándo se pidió el próximo
+        std::optional<double> wanted;  // momento del próximo, mientras se dibuja
+        Detail next;                   // ya dibujado: espera su hora
+        VectorRegion nextRegion;
+        bool ends = false;             // es el último
+        double cost = 0;               // segundos que tarda un fotograma
+        double period = 0;             // entre dos refrescos de la pantalla
+    };
+    std::optional<Playback> playback_;                     // vacío: parada
+    std::vector<VectorRegion::Click> clicks_;              // los hechos en ella
+    double playTime_ = 0;                                  // momento de la animación que hay en pantalla
+    bool playEnded_ = false;
     size_t frame_ = 0;                                     // fotograma en pantalla (animaciones)
     std::optional<FrameTimer> frameTimer_;
     std::optional<FrameTimer::Clock::time_point> frameDue_;  // cuándo toca el siguiente; vacío: sin animación en marcha
@@ -161,6 +179,7 @@ private:
     std::unordered_map<std::wstring, FileStamp> stamps_;
 
     bool dragging_ = false;
+    std::optional<POINT> pressed_;  // dónde se pulsó el botón, mientras pueda ser un clic y no un arrastre
     bool sliderDragging_ = false;
     bool trackingMouse_ = false;
     POINT lastMouse_{};
@@ -177,6 +196,9 @@ private:
     float dumpZoom_ = 0;
     bool dumpProgressive_ = false;
     int uiFrames_ = 0;  // --ui-frames N
+    double playSeconds_ = 0;  // --play S
+    std::vector<VectorRegion::Click> dumpClicks_;  // --click S,X,Y
+    std::vector<double> playShown_;  // --play: cuándo salió cada fotograma y a qué momento corresponde, en segundos
     bool dumpFullscreen_ = false;      // --show-fullscreen
     std::optional<bool> forcedLight_;  // --theme light|dark
     bool themeSwitch_ = false;         // --theme-switch

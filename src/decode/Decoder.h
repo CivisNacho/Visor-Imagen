@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <vector>
 #include <stop_token>
 #include <string_view>
 
@@ -15,10 +16,13 @@ struct ImageInfo {
     uint8_t orientation = 1;  // EXIF 1–8; se aplica en la vista, nunca a los píxeles
     bool hdr = false;         // PQ/HLG: tone-mapping a SDR, o en FP16 en una pantalla HDR
     float peakNits = 0;       // HDR: luminancia máxima del contenido (CLLI o supuesta)
-    bool vector = false;      // SVG: width×height es su tamaño natural, y se dibuja a cualquier escala (decodeRegion)
+    // SVG: width×height es su tamaño natural, y se dibuja a cualquier escala (decodeRegion). Si además es animada, no
+    // tiene fotogramas: se dibuja en el momento que haga falta.
+    bool vector = false;
     // Dibujo sobre transparente que no se vería en el fondo del visor: lo oscuro en el tema oscuro (va sobre una hoja
     // blanca) y lo claro en el tema claro (va sobre una oscura).
     bool paperOnDark = false, paperOnLight = false;
+    bool themed = false;  // SVG con otros colores para quien usa el modo oscuro
     const wchar_t* format = L"";
 };
 
@@ -77,11 +81,17 @@ inline uint32_t ScaledSize(uint32_t size, uint32_t denominator) {
 }
 
 // Zona de una imagen vectorial y la escala a la que se dibuja: `width`×`height` píxeles desde el punto (x, y) de la
-// imagen, con `scaleX`×`scaleY` píxeles por cada píxel lógico.
+// imagen, con `scaleX`×`scaleY` píxeles por cada píxel lógico, a los `time` segundos de su animación.
 struct VectorRegion {
+    struct Click {
+        double time = 0, x = 0, y = 0;  // en píxeles lógicos
+        bool operator==(const Click&) const = default;
+    };
     double x = 0, y = 0;
     double scaleX = 1, scaleY = 1;
     uint32_t width = 0, height = 0;
+    double time = 0;
+    std::vector<Click> clicks;  // los que se han hecho en la imagen hasta ahora: algunas animaciones los esperan
     bool operator==(const VectorRegion&) const = default;
 };
 
@@ -104,6 +114,8 @@ public:
     virtual bool decode(const DecodeTarget& target, uint32_t denominator, const std::stop_token& stop) = 0;
     // Solo si info.vector: dibuja esa zona a esa escala, en BGRA8 premultiplicado.
     virtual bool decodeRegion(const DecodeTarget&, const VectorRegion&, const std::stop_token&) { return false; }
+    // Tras decodeRegion(): la animación sigue después de ese momento.
+    virtual bool keepsMoving() const { return false; }
     // Solo si info.animated: el siguiente fotograma (empezando por el primero), ya compuesto
     // sobre el lienzo completo. Las animaciones se decodifican solo por esta vía.
     virtual FrameResult decodeNextFrame(const DecodeTarget&, uint32_t& /*delayMs*/, const std::stop_token&) {
@@ -119,7 +131,8 @@ inline uint32_t NormalizeFrameDelay(uint32_t ms) {
 // Elige el decodificador por la firma del archivo. nullptr si el formato no está soportado.
 // `file` es el handle del archivo proyectado, para entregárselo al proceso aislado; con nullptr, los formatos que
 // lo necesitan tampoco se abren (la interfaz nunca espera a otro proceso). `stop` cancela esa espera.
-std::unique_ptr<IDecoder> CreateDecoder(std::span<const uint8_t> bytes, void* file, const std::stop_token& stop = {});
+// `dark`: para verla en el modo oscuro (ImageInfo::themed).
+std::unique_ptr<IDecoder> CreateDecoder(std::span<const uint8_t> bytes, void* file, const std::stop_token& stop = {}, bool dark = false);
 
 // Extensiones que se listan al navegar por una carpeta (en minúsculas, sin punto).
 bool IsSupportedExtension(std::wstring_view extension);

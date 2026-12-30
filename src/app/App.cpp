@@ -205,6 +205,12 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
             dumpZoom_ = std::wcstof(args[++i].c_str(), nullptr);  // --dump con un zoom centrado concreto
         } else if (args[i] == L"--ui-frames" && i + 1 < args.size()) {
             uiFrames_ = int(std::wcstol(args[++i].c_str(), nullptr, 10));  // --dump: antes, N fotogramas para medir el dibujo
+        } else if (args[i] == L"--play" && i + 1 < args.size()) {
+            playSeconds_ = std::wcstod(args[++i].c_str(), nullptr);  // --dump tras reproducir S segundos de un SVG animado
+        } else if (args[i] == L"--click" && i + 1 < args.size()) {
+            VectorRegion::Click click;  // con --play: pulsa en el punto X,Y de la imagen al llegar al segundo S
+            if (swscanf_s(args[++i].c_str(), L"%lf,%lf,%lf", &click.time, &click.x, &click.y) == 3)
+                dumpClicks_.push_back(click);
         } else if (args[i] == L"--progressive") {
             dumpProgressive_ = true;  // --dump tras subir los tiles por el bucle normal (8 por fotograma)
         } else if (args[i] == L"--show-ui") {
@@ -368,6 +374,7 @@ void App::startScheduler() {
     scheduler_ = std::make_unique<DecodeScheduler>(gpuPromise_.get_future().share(),
                                                    [hwnd] { PostMessageW(hwnd, WM_APP_DECODED, 0, 0); });
     scheduler_->setHdrOutput(display_.hdr);
+    scheduler_->setDark(!light_);
 }
 
 void App::createGraphics(GpuDevice::D3D d3d) {
@@ -480,6 +487,7 @@ void App::onDeviceLost() {
     scheduler_.reset();
     displayed_.reset();
     detail_ = {};
+    playback_.reset();
     dropFade();
     cache_ = std::make_unique<ImageCache>(kStartupCacheBudget);
     renderer_.reset();
@@ -739,6 +747,10 @@ void App::showCurrent() {
             frame_ = 0;
             displayed_ = std::move(best);
             detail_ = {};
+            playback_.reset();
+            playTime_ = 0;
+            playEnded_ = false;
+            clicks_ = dumpClicks_;
         }
         displayedPath_ = currentPath_;
         displayedIsPreview_ = !full;
@@ -970,6 +982,9 @@ std::optional<VectorRegion> App::missingDetail() const {
     if (navigationHeld_ || !displayed_ || !displayed_->info().vector || displayedPath_ != currentPath_ ||
         viewPath_ != currentPath_ || noDetail_.contains(currentPath_))
         return {};
+    // En una animación en marcha, el próximo fotograma sale siempre con la vista del momento en el que se pide.
+    if (playback_ && !playback_->wanted)
+        return {};
     using Matrix = D2D1::Matrix3x2F;
     const auto map = [](const Matrix& matrix, const D2D1_RECT_F& r) {  // giros de 90°: sigue siendo un rectángulo
         const auto a = matrix.TransformPoint({r.left, r.top}), b = matrix.TransformPoint({r.right, r.bottom});
@@ -994,9 +1009,9 @@ std::optional<VectorRegion> App::missingDetail() const {
     if (visible.right <= visible.left || visible.bottom <= visible.top)
         return {};
     // La imagen entera ya está a esa escala (pantalla completa), o lo está el detalle que hay.
-    if (std::abs(displayed_->pixelRatio() - zoom) * std::max(width, height) < kTolerance)
+    if (!playback_ && playTime_ == 0 && std::abs(displayed_->pixelRatio() - zoom) * std::max(width, height) < kTolerance)
         return {};
-    if (detail_.image && detail_.zoom == zoom) {
+    if (!playback_ && detail_.image && detail_.zoom == zoom) {
         const D2D1_RECT_F have = map(toScreen, detail_.rect);
         const auto aligned = [&](float v) { return std::abs(v - std::round(v)) < kTolerance; };
         if (have.left < visible.left + kTolerance && have.top < visible.top + kTolerance &&
@@ -1010,6 +1025,8 @@ std::optional<VectorRegion> App::missingDetail() const {
     region.scaleX = region.scaleY = zoom;
     region.width = uint32_t(std::max(1L, std::lround((source.right - source.left) * zoom)));
     region.height = uint32_t(std::max(1L, std::lround((source.bottom - source.top) * zoom)));
+    region.time = playback_ ? *playback_->wanted : playTime_;
+    region.clicks = clicks_;
     // Si es justo la que hay, no se puede afinar más (coordenadas enormes): no se pide sin fin.
     if (detail_.image && region == detailRegion_)
         return {};
@@ -1055,6 +1072,8 @@ void App::scheduleJobs() {
             job.region = *region;
             jobs.push_back(std::move(job));
             detailRequested_ = true;
+            if (playback_ && playback_->asked == Clock::time_point{})
+                playback_->asked = Clock::now();
         }
     }
     // Prefetch por orden de utilidad: ±1 y ±2 y después +3/+4 en la dirección en que se navega y -3/-4 en la otra;
@@ -1118,34 +1137,55 @@ void App::onDecoded() {
             trimBackground();
         return;
     }
-    scheduleRelease();
     auto results = scheduler_->takeResults();
-    if (results.empty())
+    if (results.empty()) {
+        scheduleRelease();
         return;  // solo avisa de que el planificador se ha quedado sin trabajo
+    }
+    bool onlyFrames = true;  // de una animación en marcha: saldrán a su hora, y no cambia nada más
     for (auto& out : results) {
         if (out.info.hdr && out.hdrMode != display_.hdr)
             continue;  // decodificada para la otra pantalla: se vuelve a pedir
+        const bool otherTheme = out.info.themed && out.dark == light_;
         if (out.kind == DecodeKind::Detail) {
             detailRequested_ = false;
             if (!out.error.empty()) {
                 noDetail_.insert(out.path);
-            } else if (displayed_ && displayedPath_ == out.path) {
+            } else if (!otherTheme && displayed_ && displayedPath_ == out.path && (!playback_ || playback_->wanted == out.region.time)) {
                 try {
                     ImageInfo info = out.info;
                     info.width = out.region.width;
                     info.height = out.region.height;
                     const float zoom = float(out.region.scaleX);
-                    detail_ = {std::make_shared<GpuImage>(*gpu_, out.frames, info),
-                               D2D1::RectF(float(out.region.x), float(out.region.y), float(out.region.x + out.region.width / out.region.scaleX),
-                                           float(out.region.y + out.region.height / out.region.scaleY)),
-                               zoom};
+                    Detail detail{std::make_shared<GpuImage>(*gpu_, out.frames, info),
+                                  D2D1::RectF(float(out.region.x), float(out.region.y), float(out.region.x + out.region.width / out.region.scaleX),
+                                              float(out.region.y + out.region.height / out.region.scaleY)),
+                                  zoom};
+                    if (playback_) {
+                        const double cost = MsSince(playback_->asked) / 1000;
+                        playback_->cost = std::max(cost, (playback_->cost * 3 + cost) / 4);  // un pico se olvida poco a poco
+                        playback_->next = std::move(detail);
+                        playback_->nextRegion = out.region;
+                        // Un clic que aún no ha llegado puede volver a ponerla en marcha.
+                        playback_->ends = !out.keepsMoving && out.region.clicks.size() == clicks_.size() &&
+                                          (clicks_.empty() || clicks_.back().time <= out.region.time);
+                        playback_->wanted.reset();
+                        frameDue_ = playback_->start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(out.region.time));
+                        frameTimer_->start(*frameDue_);
+                        continue;
+                    }
+                    detail_ = std::move(detail);
                     detailRegion_ = out.region;
                 } catch (...) {
                     noDetail_.insert(out.path);
                 }
             }
+            onlyFrames = false;
             continue;
         }
+        onlyFrames = false;
+        if (otherTheme)
+            continue;
         stamps_[out.path] = StampOf(out.path);
         if (out.kind == DecodeKind::Preview && (out.skipped || !out.error.empty())) {
             // Un fallo de la vista previa no importa: la decodificación completa decide.
@@ -1185,6 +1225,9 @@ void App::onDecoded() {
         auto guard = gpu_->lock();
         gpu_->context()->Flush();
     }
+    if (onlyFrames)
+        return;
+    scheduleRelease();
     showCurrent();
 }
 
@@ -1243,6 +1286,7 @@ void App::showFolderCurrent() {
         currentPath_.clear();
         displayed_.reset();
         detail_ = {};
+        playback_.reset();
         message_ = i18n::Text(i18n::S::Hint);
         updateTitle();
         invalidate();
@@ -1496,6 +1540,31 @@ Scene App::makeScene(double now) const {
 
 // Programa el siguiente fotograma de la animación en pantalla (o detiene el temporizador).
 void App::syncAnimation() {
+    if (displayed_ && displayed_->info().vector) {
+        const bool plays = displayed_->info().animated && displayedPath_ == currentPath_ && !playEnded_ &&
+                           !IsIconic(window_.hwnd()) && (!bench_ || playSeconds_ > playTime_);
+        if (!plays) {
+            playback_.reset();
+        } else if (!playback_) {
+            if (!frameTimer_)
+                frameTimer_.emplace(window_.hwnd(), WM_APP_NEXT_FRAME);
+            playback_.emplace();
+            playback_->start = Clock::now() - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(playTime_));
+            DWM_TIMING_INFO timing{sizeof(timing)};
+            LARGE_INTEGER frequency;
+            QueryPerformanceFrequency(&frequency);
+            if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &timing)))
+                playback_->period = double(timing.qpcRefreshPeriod) / double(frequency.QuadPart);
+            askNextFrame();
+            if (bench_) {
+                playShown_ = {Now(), playTime_};
+                if (dumpZoom_ > 0)
+                    view_.setZoomImmediately(dumpZoom_);
+            }
+        }
+        return;
+    }
+    playback_.reset();
     if (!displayed_ || displayed_->frameCount() < 2 || IsIconic(window_.hwnd())) {
         frameDue_.reset();
         if (frameTimer_)
@@ -1513,6 +1582,8 @@ void App::syncAnimation() {
 // Cada fotograma cuenta desde la hora a la que tocaba el anterior, no desde que se dibujó: los retrasos no se
 // acumulan y, si la interfaz se detuvo un momento, se saltan los que ya han pasado.
 void App::onAnimationTick() {
+    if (playback_)
+        return showNextFrame();
     if (!frameDue_ || !displayed_ || displayed_->frameCount() < 2)
         return;
     const auto now = Clock::now();
@@ -1527,6 +1598,57 @@ void App::onAnimationTick() {
     frameTimer_->start(*frameDue_);
 }
 
+// Elige el momento del próximo fotograma de un SVG animado: el primer refresco de la pantalla para el que dará tiempo a
+// dibujarlo. Los pasos son de refrescos enteros, para que el movimiento sea regular.
+void App::askNextFrame() {
+    playback_->asked = {};
+    const double now = std::chrono::duration<double>(Clock::now() - playback_->start).count();
+    const double ready = now + playback_->cost, period = playback_->period;
+    playback_->wanted = period > 0 ? playTime_ + std::max(1.0, std::ceil((ready - playTime_) / period)) * period : ready;
+}
+
+void App::showNextFrame() {
+    if (!playback_->next.image || !frameDue_)
+        return;
+    if (Clock::now() < *frameDue_) {
+        frameTimer_->start(*frameDue_);
+        return;
+    }
+    VISOR_TRACE_MARK("AnimationTick");
+    frameDue_.reset();
+    detail_ = std::exchange(playback_->next, {});
+    detailRegion_ = playback_->nextRegion;
+    playTime_ = detailRegion_.time;
+    playEnded_ = playback_->ends;
+    if (playSeconds_ > 0)
+        playShown_.insert(playShown_.end(), {Now(), playTime_});
+    if (playEnded_ || (bench_ && playTime_ >= playSeconds_))
+        playback_.reset();
+    else
+        askNextFrame();
+    scheduleJobs();
+    invalidate();
+    if (!playback_)
+        benchStep();
+}
+
+// Hay animaciones que esperan un clic en un elemento de la imagen. Si no era en ninguno, no cambia nada.
+void App::clickImage(POINT p) {
+    if (!displayed_ || !displayed_->info().animated || !displayed_->info().vector || displayedPath_ != currentPath_)
+        return;
+    const D2D1_MATRIX_3X2_F transform = view_.transform();
+    D2D1::Matrix3x2F toImage = *D2D1::Matrix3x2F::ReinterpretBaseType(&transform);
+    if (!toImage.Invert())
+        return;
+    const auto at = toImage.TransformPoint({float(p.x), float(p.y) - contentTop_});
+    if (at.x < 0 || at.y < 0 || at.x > float(displayed_->width()) || at.y > float(displayed_->height()))
+        return;
+    clicks_.push_back({playTime_, at.x, at.y});
+    playEnded_ = false;
+    syncAnimation();
+    scheduleJobs();
+}
+
 D2D1_COLOR_F App::background() const {
     // Transparente sobre Mica; sólido en pantalla completa o en Windows 10.
     return window_.hasBackdrop() && !window_.isFullscreen() && !dumpFullscreen_ ? D2D1::ColorF(0, 0.0f)
@@ -1537,6 +1659,16 @@ void App::applyTheme() {
     light_ = forcedLight_.value_or(LightMode());
     window_.setDark(!light_);
     overlay_.setTheme(light_, AccentColor(light_));
+    if (!scheduler_)
+        return;
+    scheduler_->setDark(!light_);
+    // Los SVG con otros colores para este modo se vuelven a dibujar; mientras, se ve el que había.
+    cache_->removeIf([](const GpuImage& image) { return image.info().themed; });
+    if (displayed_ && displayed_->info().themed) {
+        displayedPath_.clear();
+        playback_.reset();
+        showCurrent();
+    }
 }
 
 void App::viewChanged(bool now) {
@@ -1704,6 +1836,18 @@ void App::benchStep() {
             scheduleJobs();
             return;
         }
+        if (!playShown_.empty()) {
+            // Ya en marcha (la segunda mitad): el peor hueco entre dos fotogramas y el mayor retraso de uno.
+            const size_t count = playShown_.size() / 2 - 1;
+            double gap = 0, late = 0;
+            for (size_t i = count / 2 + 1; i <= count; ++i) {
+                gap = std::max(gap, playShown_[i * 2] - playShown_[i * 2 - 2]);
+                late = std::max(late, playShown_[i * 2] - playShown_[0] - playShown_[i * 2 + 1]);
+            }
+            if (count > 0)
+                benchDetail_ += std::format("play: frames={} fps={:.1f} max_gap={:.1f} max_late={:.1f} time={:.4f}; ", count,
+                                            count / (playShown_[count * 2] - playShown_[0]), gap * 1000, late * 1000, playTime_);
+        }
         if (dumpProgressive_) {
             // El bucle principal sigue dibujando mientras queden tiles; render() avisa al acabar.
             benchPhase_ = 5;
@@ -1724,9 +1868,13 @@ void App::benchStep() {
             }
             benchDetail_ += std::format("ui_frames={} draw_avg={:.3f} draw_max={:.3f}; ", uiFrames_, total / uiFrames_, worst);
         }
-        if (themeSwitch_) {
+        if (std::exchange(themeSwitch_, false)) {
             forcedLight_ = !light_;
+            benchPhase_ = 0;
             SendMessageW(window_.hwnd(), WM_SETTINGCHANGE, 0, LPARAM(L"ImmersiveColorSet"));
+            if (!displaySharp())
+                return;  // un SVG con otros colores para ese tema: se vuelve a decodificar
+            benchPhase_ = 1;
         }
         prepareOverlay(Now());
         Scene scene = makeScene(Now());
@@ -1877,6 +2025,7 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         SetCapture(hwnd);
         dragging_ = true;
+        pressed_ = POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         lastMouse_ = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         return 0;
     }
@@ -1891,6 +2040,8 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (sliderDragging_) {
             dragZoomSlider(float(p.x));
         } else if (dragging_) {
+            if (pressed_ && (std::abs(p.x - pressed_->x) > GetSystemMetrics(SM_CXDRAG) || std::abs(p.y - pressed_->y) > GetSystemMetrics(SM_CYDRAG)))
+                pressed_.reset();
             view_.pan(float(p.x - lastMouse_.x), float(p.y - lastMouse_.y));
             lastMouse_ = p;
             invalidate();
@@ -1915,11 +2066,14 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
 
     case WM_LBUTTONUP:
+        if (const auto point = std::exchange(pressed_, std::nullopt))
+            clickImage(*point);
         ReleaseCapture();
         return 0;
 
     case WM_CAPTURECHANGED:
         dragging_ = sliderDragging_ = false;
+        pressed_.reset();
         overlay_.onRelease();
         invalidate();
         return 0;

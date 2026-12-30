@@ -37,6 +37,11 @@ wil::unique_handle LowIntegrityToken() {
     return ok ? std::move(restricted) : wil::unique_handle{};
 }
 
+wil::unique_handle CreateSection(uint64_t bytes) {
+    return wil::unique_handle(
+        CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, DWORD(bytes >> 32), DWORD(bytes), nullptr));
+}
+
 }  // namespace
 
 std::unique_ptr<HostProcess> HostProcess::Launch(HANDLE job) {
@@ -145,15 +150,57 @@ bool HostProcess::transfer(void* data, DWORD size, bool write) {
     return true;
 }
 
-bool HostProcess::call(const HostRequest& request, HostReply& reply, const std::stop_token& stop) {
+bool HostProcess::call(const HostRequest& request, HostReply& reply, const std::stop_token& stop, std::span<const VectorRegion::Click> clicks) {
     VISOR_TRACE_SCOPE("HostCall", TraceLoggingUInt32(uint32_t(request.op), "op"));
     cancel_.ResetEvent();
     const std::stop_callback onStop(stop, [this] { cancel_.SetEvent(); });
     HostRequest copy = request;
-    if (alive_ && transfer(&copy, sizeof(copy), true) && transfer(&reply, sizeof(reply), false) && reply.magic == kHostMagic)
+    copy.clicks = uint32_t(clicks.size());
+    std::vector<VectorRegion::Click> sent(clicks.begin(), clicks.end());
+    bool ok = alive_ && transfer(&copy, sizeof(copy), true) && transfer(sent.data(), DWORD(sent.size() * sizeof(sent[0])), true) &&
+              transfer(&reply, sizeof(reply), false);
+    while (ok && reply.magic == kHostMagic && reply.imageBytes)
+        ok = lendImage(reply.imageBytes, stop) && transfer(&reply, sizeof(reply), false);
+    if (ok && reply.magic == kHostMagic)
         return true;
     kill();
     return false;
+}
+
+bool HostProcess::lendImage(uint64_t bytes, const std::stop_token& stop) {
+    HostRequest request;
+    request.op = HostOp::Image;
+    const auto encodedSection = CreateSection(bytes);
+    request.handle = encodedSection ? share(encodedSection.get(), FILE_MAP_READ | FILE_MAP_WRITE) : 0;
+    if (!request.handle)
+        return transfer(&request, sizeof(request), true);  // sin sitio para ella: el hijo sigue sin la imagen
+    HostReply reply;
+    if (!transfer(&request, sizeof(request), true) || !transfer(&reply, sizeof(reply), false) || !reply.ok)
+        return false;
+
+    // Se decodifica una copia: el hijo podría seguir cambiando la sección.
+    std::vector<uint8_t> encoded;
+    if (const wil::unique_mapview_ptr<uint8_t> view(static_cast<uint8_t*>(MapViewOfFile(encodedSection.get(), FILE_MAP_READ, 0, 0, 0))); view)
+        encoded.assign(view.get(), view.get() + bytes);
+    request.handle = 0;
+    wil::unique_handle pixels;
+    ImageInfo info;
+    // Sin archivo, los formatos del proceso aislado no se abren: un SVG no puede pedir otro.
+    const auto decoder = CreateDecoder(encoded, nullptr, stop);
+    if (decoder && SafeReadInfo(*decoder, info) && info.width && info.height)
+        pixels = CreateSection(uint64_t(info.width) * info.height * 4);
+    if (const wil::unique_mapview_ptr<uint8_t> view(
+            pixels ? static_cast<uint8_t*>(MapViewOfFile(pixels.get(), FILE_MAP_WRITE, 0, 0, 0)) : nullptr); view) {
+        const DecodeTarget target{view.get(), info.width * 4};
+        uint32_t delay = 0;
+        if (info.animated ? SafeDecodeNextFrame(*decoder, target, delay, stop) == FrameResult::Frame
+                          : SafeDecode(*decoder, target, 1, stop))
+            request.handle = share(pixels.get(), FILE_MAP_READ);
+        request.width = info.width;
+        request.height = info.height;
+        request.orientation = info.orientation;
+    }
+    return transfer(&request, sizeof(request), true);
 }
 
 HostPool& HostPool::Instance() {
@@ -248,6 +295,7 @@ bool IsolatedDecoder::readInfo(ImageInfo& info) {
         return false;
     HostRequest request;
     request.op = HostOp::Open;
+    request.dark = dark_;
     request.handle = host_->share(file_, 0);
     HostReply reply;
     if (!request.handle || !host_->call(request, reply, stop_) || !reply.ok)
@@ -263,8 +311,10 @@ bool IsolatedDecoder::readInfo(ImageInfo& info) {
     info.hdr = reply.hdr;
     info.peakNits = reply.peakNits;
     info.vector = reply.vector;
+    info.animated = reply.animated;
     info.paperOnDark = reply.paperOnDark;
     info.paperOnLight = reply.paperOnLight;
+    info.themed = reply.themed;
     hdrOutput_ = reply.hdrOutput;
     switch (reply.format) {
     case HostFormat::Psd: info.format = L"PSD"; break;
@@ -294,11 +344,12 @@ bool IsolatedDecoder::decodeRegion(const DecodeTarget& target, const VectorRegio
     request.scaleY = region.scaleY;
     request.width = region.width;
     request.height = region.height;
-    return transfer(request, target, region.width, region.height, stop);
+    request.time = region.time;
+    return transfer(request, target, region.width, region.height, stop, region.clicks);
 }
 
 bool IsolatedDecoder::transfer(HostRequest request, const DecodeTarget& target, uint32_t width, uint32_t height,
-                               const std::stop_token& stop) {
+                               const std::stop_token& stop, std::span<const VectorRegion::Click> clicks) {
     if (!host_ || !host_->alive())
         return false;
     // El destino ya es una sección compacta (imagen teselada): el hijo escribe en ella directamente.
@@ -307,8 +358,7 @@ bool IsolatedDecoder::transfer(HostRequest request, const DecodeTarget& target, 
     const uint64_t bytes = uint64_t(rowBytes) * height;
     wil::unique_handle section;
     if (!direct) {
-        section.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, DWORD(bytes >> 32),
-                                         DWORD(bytes), nullptr));
+        section = CreateSection(bytes);
         if (!section)
             return false;
     }
@@ -316,8 +366,9 @@ bool IsolatedDecoder::transfer(HostRequest request, const DecodeTarget& target, 
     request.pitch = rowBytes;
     request.pixelFormat = uint32_t(target.format);
     HostReply reply;
-    if (!request.handle || !host_->call(request, reply, stop) || !reply.ok)
+    if (!request.handle || !host_->call(request, reply, stop, clicks) || !reply.ok)
         return false;
+    moves_ = reply.animated;
     if (direct)
         return true;
 

@@ -1,17 +1,22 @@
 {
   "name": "lunasvg",
   "version": "3.5.0",
-  "port-version": 1,
-  "description": "lunasvg con filtros SVG",
+  "port-version": 3,
+  "description": "lunasvg con filtros SVG, texto de cualquier escritura y HTML dentro del dibujo",
   "homepage": "https://github.com/sammycage/lunasvg",
   "license": "MIT",
   "dependencies": [
+    {
+      "name": "harfbuzz",
+      "default-features": false
+    },
     {
       "name": "plutovg",
       "features": [
         "font-face-cache"
       ]
     },
+    "sheenbidi",
     {
       "name": "vcpkg-cmake",
       "host": true

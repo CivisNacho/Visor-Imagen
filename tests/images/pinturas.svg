@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200" width="400" height="200">
+  <defs>
+    <g id="ficha"><circle cx="30" cy="30" r="24" fill="context-fill" stroke="context-stroke" stroke-width="6"/><path d="M18 30h24M30 18v24" stroke="context-stroke" stroke-width="4"/></g>
+    <marker id="punta" markerWidth="4" markerHeight="4" refX="2" refY="2" orient="auto"><path d="M0 0 4 2 0 4z" fill="context-stroke"/></marker>
+    <linearGradient id="normal"><stop stop-color="red"/><stop offset="1" stop-color="lime"/></linearGradient>
+    <linearGradient id="lineal" color-interpolation="linearRGB"><stop stop-color="red"/><stop offset="1" stop-color="lime"/></linearGradient>
+    <linearGradient id="girado" gradientTransform="rotate(90)" transform-origin="0.5 0.5"><stop stop-color="navy"/><stop offset="1" stop-color="gold"/></linearGradient>
+    <radialGradient id="reves" r="0.2" fr="0.5"><stop stop-color="purple"/><stop offset="1" stop-color="white"/></radialGradient>
+    <mask id="tapa" maskContentUnits="objectBoundingBox"><rect width="1" height="1" fill="black" fill-opacity="0.3"/><circle cx="0.5" cy="0.5" r="0.35" fill="black"/></mask>
+  </defs>
+  <use href="#ficha" x="10" y="10" fill="tomato" stroke="maroon"/>
+  <use href="#ficha" x="80" y="10" fill="url(#girado)" stroke="teal"/>
+  <path d="M160 60 230 20" stroke="seagreen" stroke-width="6" marker-end="url(#punta)"/>
+  <path d="M260 60 330 20" stroke="crimson" stroke-width="6" marker-end="url(#punta)"/>
+  <rect x="10" y="90" width="180" height="20" fill="url(#normal)"/>
+  <rect x="10" y="115" width="180" height="20" fill="url(#lineal)"/>
+  <rect x="10" y="145" width="80" height="45" fill="url(#girado)"/>
+  <rect x="110" y="145" width="80" height="45" fill="url(#reves)"/>
+  <rect x="210" y="90" width="80" height="80" fill="royalblue" style="mask: url(#tapa); mask-mode: alpha"/>
+  <rect x="305" y="90" width="80" height="80" fill="royalblue" style="mask: url(#tapa); mask-mode: luminance"/>
+</svg>

@@ -1,0 +1,295 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5eba195..adfc97e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -76,6 +76,16 @@ if(STDTHREADS_LIBRARY)
+ endif()
+ 
+ target_compile_definitions(plutovg PRIVATE PLUTOVG_BUILD)
++
++# Only the image formats that browsers show inside an SVG.
++target_compile_definitions(plutovg PRIVATE STBI_ONLY_PNG STBI_ONLY_JPEG STBI_ONLY_GIF STBI_ONLY_BMP)
++if(MSVC)
++    # Small code everywhere but in the loops that go over the pixels.
++    target_compile_options(plutovg PRIVATE /Gy /Gw)
++    set(plutovg_small_sources ${plutovg_sources})
++    list(REMOVE_ITEM plutovg_small_sources source/plutovg-blend.c source/plutovg-rasterize.c source/plutovg-ft-raster.c source/plutovg-surface.c)
++    set_source_files_properties(${plutovg_small_sources} PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:/O1>")
++endif()
+ if(NOT BUILD_SHARED_LIBS)
+     target_compile_definitions(plutovg PUBLIC PLUTOVG_BUILD_STATIC)
+ endif()
+diff --git a/include/plutovg.h b/include/plutovg.h
+index 3213243..713a18e 100644
+--- a/include/plutovg.h
++++ b/include/plutovg.h
+@@ -893,6 +893,16 @@ PLUTOVG_API float plutovg_font_face_traverse_glyph_path(plutovg_font_face_t* fac
+  */
+ PLUTOVG_API float plutovg_font_face_text_extents(plutovg_font_face_t* face, float size, const void* text, int length, plutovg_text_encoding_t encoding, plutovg_rect_t* extents);
+ 
++/**
++ * @brief Returns whether the font face has a glyph for a codepoint.
++ */
++PLUTOVG_API bool plutovg_font_face_has_glyph(plutovg_font_face_t* face, plutovg_codepoint_t codepoint);
++
++/**
++ * @brief Returns the data the font face was loaded from, for as long as the font face exists.
++ */
++PLUTOVG_API const void* plutovg_font_face_get_data(const plutovg_font_face_t* face, unsigned int* length, int* ttcindex);
++
+ /**
+  * @brief Represents a cache of loaded font faces.
+  */
+diff --git a/source/plutovg-font.c b/source/plutovg-font.c
+index 0ad89b1..1b11152 100644
+--- a/source/plutovg-font.c
++++ b/source/plutovg-font.c
+@@ -170,6 +170,8 @@ struct plutovg_font_face {
+     int y1;
+     int x2;
+     int y2;
++    unsigned int length;
++    int ttcindex;
+     stbtt_fontinfo info;
+     plutovg_mutex_t mutex;
+     plutovg_glyph_cache_t cache;
+@@ -309,6 +311,8 @@ plutovg_font_face_t* plutovg_font_face_load_from_data(const void* data, unsigned
+ 
+     plutovg_font_face_t* face = malloc(sizeof(plutovg_font_face_t));
+     plutovg_init_reference(face);
++    face->length = length;
++    face->ttcindex = ttcindex;
+     face->info = info;
+     stbtt_GetFontVMetrics(&face->info, &face->ascent, &face->descent, &face->line_gap);
+     stbtt_GetFontBoundingBox(&face->info, &face->x1, &face->y1, &face->x2, &face->y2);
+@@ -458,6 +462,18 @@ float plutovg_font_face_traverse_glyph_path(plutovg_font_face_t* face, float siz
+     return glyph->advance_width * scale;
+ }
+ 
++bool plutovg_font_face_has_glyph(plutovg_font_face_t* face, plutovg_codepoint_t codepoint)
++{
++    return plutovg_font_face_get_glyph(face, codepoint)->index != 0;
++}
++
++const void* plutovg_font_face_get_data(const plutovg_font_face_t* face, unsigned int* length, int* ttcindex)
++{
++    if(length) *length = face->length;
++    if(ttcindex) *ttcindex = face->ttcindex;
++    return face->info.data;
++}
++
+ float plutovg_font_face_text_extents(plutovg_font_face_t* face, float size, const void* text, int length, plutovg_text_encoding_t encoding, plutovg_rect_t* extents)
+ {
+     plutovg_text_iterator_t it;
+@@ -580,12 +596,26 @@ void plutovg_font_face_cache_reset(plutovg_font_face_cache_t* cache)
+     plutovg_mutex_unlock(&cache->mutex);
+ }
+ 
++// The names of the families do not depend on the case.
++static int plutovg_family_compare(const char* a, const char* b)
++{
++    for(;; ++a, ++b) {
++        int ca = (unsigned char)(*a);
++        int cb = (unsigned char)(*b);
++        if(ca >= 'A' && ca <= 'Z') ca += 'a' - 'A';
++        if(cb >= 'A' && cb <= 'Z') cb += 'a' - 'A';
++        if(ca != cb || ca == 0) {
++            return ca - cb;
++        }
++    }
++}
++
+ static void plutovg_font_face_cache_add_entry(plutovg_font_face_cache_t* cache, plutovg_font_face_entry_t* entry)
+ {
+     plutovg_mutex_lock(&cache->mutex);
+ 
+     for(int i = 0; i < cache->size; ++i) {
+-        if(strcmp(entry->family, cache->entries[i]->family) == 0) {
++        if(plutovg_family_compare(entry->family, cache->entries[i]->family) == 0) {
+             entry->next = cache->entries[i];
+             cache->entries[i] = entry;
+             goto unlock;
+@@ -644,7 +674,7 @@ static int plutovg_font_face_entry_compare(const void* a, const void* b)
+ {
+     const plutovg_font_face_entry_t* a_entry = *(const plutovg_font_face_entry_t**)a;
+     const plutovg_font_face_entry_t* b_entry = *(const plutovg_font_face_entry_t**)b;
+-    return strcmp(a_entry->family, b_entry->family);
++    return plutovg_family_compare(a_entry->family, b_entry->family);
+ }
+ 
+ plutovg_font_face_t* plutovg_font_face_cache_get(plutovg_font_face_cache_t* cache, const char* family, bool bold, bool italic)
+diff --git a/source/plutovg-path.c b/source/plutovg-path.c
+index 2efaa63..d94c23a 100644
+--- a/source/plutovg-path.c
++++ b/source/plutovg-path.c
+@@ -468,8 +468,6 @@ void plutovg_path_traverse_flatten(const plutovg_path_t* path, plutovg_path_trav
+         return;
+     }
+ 
+-    const float threshold = 0.25f;
+-
+     plutovg_path_iterator_t it;
+     plutovg_path_iterator_init(&it, path);
+ 
+@@ -494,20 +492,25 @@ void plutovg_path_traverse_flatten(const plutovg_path_t* path, plutovg_path_trav
+             beziers[0].y3 = points[1].y;
+             beziers[0].x4 = points[2].x;
+             beziers[0].y4 = points[2].y;
++            // The far away points are not precise enough for more pieces.
++            float size = 0.f;
++            for(int i = 0; i < 3; ++i)
++                size = plutovg_max(size, plutovg_max(fabsf(points[i].x), fabsf(points[i].y)));
++            const float threshold = plutovg_max(0.25f, size * 4e-7f);
+             bezier_t* b = beziers;
+             while(b >= beziers) {
+                 float y4y1 = b->y4 - b->y1;
+                 float x4x1 = b->x4 - b->x1;
+                 float l = fabsf(x4x1) + fabsf(y4y1);
+-                float d;
++                double d;
+                 if(l > 1.f) {
+-                    d = fabsf((x4x1)*(b->y1 - b->y2) - (y4y1)*(b->x1 - b->x2)) + fabsf((x4x1)*(b->y1 - b->y3) - (y4y1)*(b->x1 - b->x3));
++                    d = fabs((double)(x4x1)*(b->y1 - b->y2) - (double)(y4y1)*(b->x1 - b->x2)) + fabs((double)(x4x1)*(b->y1 - b->y3) - (double)(y4y1)*(b->x1 - b->x3));
+                 } else {
+                     d = fabsf(b->x1 - b->x2) + fabsf(b->y1 - b->y2) + fabsf(b->x1 - b->x3) + fabsf(b->y1 - b->y3);
+                     l = 1.f;
+                 }
+ 
+-                if(d < threshold*l || b == beziers + 31) {
++                if(!(d >= (double)threshold*l) || b == beziers + 31) {
+                     plutovg_point_t p = { b->x4, b->y4 };
+                     traverse_func(closure, PLUTOVG_PATH_COMMAND_LINE_TO, &p, 1);
+                     --b;
+@@ -525,6 +528,7 @@ void plutovg_path_traverse_flatten(const plutovg_path_t* path, plutovg_path_trav
+ 
+ typedef struct {
+     const float* dashes; int ndashes;
++    float dash_sum; float remaining;
+     float start_phase; float phase;
+     int start_index; int index;
+     bool start_toggle; bool toggle;
+@@ -553,6 +557,21 @@ static void dash_traverse_func(void* closure, plutovg_path_command_t command, co
+     float dy = p1.y - p0.y;
+     float dist0 = sqrtf(dx*dx + dy*dy);
+     float dist1 = 0.f;
++
++    // Too many dashes can not be seen, and would never end.
++    float count = dist0 / dasher->dash_sum * dasher->ndashes;
++    if(!(count <= dasher->remaining)) {
++        if(!dasher->toggle)
++            dasher->traverse_func(dasher->closure, PLUTOVG_PATH_COMMAND_MOVE_TO, &p0, 1);
++        dasher->traverse_func(dasher->closure, PLUTOVG_PATH_COMMAND_LINE_TO, &p1, 1);
++        dasher->toggle = true;
++        dasher->index = dasher->index % 2;
++        dasher->phase = 0.f;
++        dasher->current_point = p1;
++        return;
++    }
++
++    dasher->remaining -= count;
+     while(dist0 - dist1 > dasher->dashes[dasher->index % dasher->ndashes] - dasher->phase) {
+         dist1 += dasher->dashes[dasher->index % dasher->ndashes] - dasher->phase;
+         float a = dist1 / dist0;
+@@ -583,7 +602,7 @@ void plutovg_path_traverse_dashed(const plutovg_path_t* path, float offset, cons
+         dash_sum += dashes[i];
+     if(ndashes % 2 == 1)
+         dash_sum *= 2.f;
+-    if(dash_sum <= 0.f) {
++    if(!(dash_sum > 0.f)) {
+         plutovg_path_traverse(path, traverse_func, closure);
+         return;
+     }
+@@ -591,6 +610,8 @@ void plutovg_path_traverse_dashed(const plutovg_path_t* path, float offset, cons
+     dasher_t dasher;
+     dasher.dashes = dashes;
+     dasher.ndashes = ndashes;
++    dasher.dash_sum = dash_sum;
++    dasher.remaining = 1000000.f;
+     dasher.start_phase = fmodf(offset, dash_sum);
+     if(dasher.start_phase < 0.f)
+         dasher.start_phase += dash_sum;
+diff --git a/source/plutovg-rasterize.c b/source/plutovg-rasterize.c
+index 559f0ee..5b5ceb3 100644
+--- a/source/plutovg-rasterize.c
++++ b/source/plutovg-rasterize.c
+@@ -189,7 +189,17 @@ static void ft_outline_destroy(PVG_FT_Outline* outline)
+     free(outline);
+ }
+ 
+-#define FT_COORD(x) (PVG_FT_Pos)(roundf(x * 64))
++// Beyond this size, in 1/64 of a pixel, the numbers of the rasterizer overflow and it goes through lines that do not exist.
++#define FT_MAX_COORD (4000000 * 64)
++
++static PVG_FT_Pos ft_clamp_coord(double value)
++{
++    if(value > FT_MAX_COORD) return FT_MAX_COORD;
++    if(value < -FT_MAX_COORD) return -FT_MAX_COORD;
++    return value == value ? (PVG_FT_Pos)value : 0;
++}
++
++#define FT_COORD(x) ft_clamp_coord(roundf((x) * 64))
+ static void ft_outline_move_to(PVG_FT_Outline* ft, float x, float y)
+ {
+     ft->points[ft->n_points].x = FT_COORD(x);
+@@ -303,10 +313,30 @@ static PVG_FT_Outline* ft_outline_convert_stroke(const plutovg_path_t* path, con
+     double scale_y = sqrt(matrix->c * matrix->c + matrix->d * matrix->d);
+ 
+     double scale = hypot(scale_x, scale_y) / PLUTOVG_SQRT2;
++
++    // When the matrix does not scale the same in every direction neither does the width of the stroke. The outline is made
++    // with a uniform scale, the largest one, and what is left of the matrix is applied to it.
++    double dot = matrix->a * matrix->c + matrix->b * matrix->d;
++    double det = matrix->a * matrix->d - matrix->b * matrix->c;
++    double half_sum = (scale_x * scale_x + scale_y * scale_y) * 0.5;
++    double half_diff = (scale_x * scale_x - scale_y * scale_y) * 0.5;
++    double largest = sqrt(half_sum + sqrt(half_diff * half_diff + dot * dot));
++    double smallest = largest > 0 ? fabs(det) / largest : 0;
++    bool is_uniform = largest - smallest <= largest * 1e-3 || smallest < largest * 1e-3;
++    plutovg_matrix_t uniform_matrix = *matrix;
++    if(!is_uniform) {
++        // The origin is chosen so that the coordinates are about as large as those of the canvas.
++        scale = largest;
++        uniform_matrix.a = uniform_matrix.d = (float)scale;
++        uniform_matrix.b = uniform_matrix.c = 0.f;
++        uniform_matrix.e = (float)((matrix->d * (double)matrix->e - matrix->c * (double)matrix->f) / det * scale);
++        uniform_matrix.f = (float)((matrix->a * (double)matrix->f - matrix->b * (double)matrix->e) / det * scale);
++    }
++
+     double width = stroke_data->style.width * scale;
+ 
+-    PVG_FT_Fixed ftWidth = (PVG_FT_Fixed)(width * 0.5 * (1 << 6));
+-    PVG_FT_Fixed ftMiterLimit = (PVG_FT_Fixed)(stroke_data->style.miter_limit * (1 << 16));
++    PVG_FT_Fixed ftWidth = (PVG_FT_Fixed)ft_clamp_coord(width * 0.5 * (1 << 6));
++    PVG_FT_Fixed ftMiterLimit = (PVG_FT_Fixed)(fmin(stroke_data->style.miter_limit, 1000) * (1 << 16));
+ 
+     PVG_FT_Stroker_LineCap ftCap;
+     switch(stroke_data->style.cap) {
+@@ -338,7 +368,7 @@ static PVG_FT_Outline* ft_outline_convert_stroke(const plutovg_path_t* path, con
+     PVG_FT_Stroker_New(&stroker);
+     PVG_FT_Stroker_Set(stroker, ftWidth, ftCap, ftJoin, ftMiterLimit);
+ 
+-    PVG_FT_Outline* outline = ft_outline_convert_dash(path, matrix, &stroke_data->dash);
++    PVG_FT_Outline* outline = ft_outline_convert_dash(path, &uniform_matrix, &stroke_data->dash);
+     PVG_FT_Stroker_ParseOutline(stroker, outline);
+ 
+     PVG_FT_UInt points;
+@@ -347,6 +377,19 @@ static PVG_FT_Outline* ft_outline_convert_stroke(const plutovg_path_t* path, con
+ 
+     PVG_FT_Outline* stroke_outline = ft_outline_create(points, contours);
+     PVG_FT_Stroker_Export(stroker, stroke_outline);
++    if(!is_uniform) {
++        for(int i = 0; i < stroke_outline->n_points; ++i) {
++            double x = stroke_outline->points[i].x / scale;
++            double y = stroke_outline->points[i].y / scale;
++            stroke_outline->points[i].x = ft_clamp_coord(floor(matrix->a * x + matrix->c * y + 0.5));
++            stroke_outline->points[i].y = ft_clamp_coord(floor(matrix->b * x + matrix->d * y + 0.5));
++        }
++    } else {
++        for(int i = 0; i < stroke_outline->n_points; ++i) {
++            stroke_outline->points[i].x = ft_clamp_coord(stroke_outline->points[i].x);
++            stroke_outline->points[i].y = ft_clamp_coord(stroke_outline->points[i].y);
++        }
++    }
+ 
+     PVG_FT_Stroker_Done(stroker);
+     ft_outline_destroy(outline);

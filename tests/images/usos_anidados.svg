@@ -1,0 +1,1 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='300' height='200'><defs><rect id='a' width='60' height='60' fill='#036' fill-opacity='.3'/><g id='b'><use href='#a' x='5'/><use href='#a' x='80'/></g><g id='c'><use href='#b'/><use href='#b' y='70'/></g></defs><use href='#c'/><use href='#c' x='145' y='20'/></svg>

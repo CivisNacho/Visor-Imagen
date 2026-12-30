@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120" viewBox="0 0 200 120">
+<!-- Lo que dejaba al motor trabajando para siempre: millones de guiones, SVG anidados y un comentario de CSS sin cerrar. -->
+<style>rect{fill:teal} /* sin cerrar</style>
+<path d="M0 10H1e9" stroke="orange" stroke-width="6" stroke-dasharray="1 2"/>
+<svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><svg width="99%" height="99%"><rect x="10%" y="30%" width="80%" height="50%"/></svg></svg></svg></svg></svg></svg></svg></svg></svg></svg></svg></svg></svg></svg></svg></svg></svg></svg></svg></svg></svg></svg></svg></svg>
+</svg>

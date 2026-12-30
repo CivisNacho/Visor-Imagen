@@ -206,21 +206,23 @@ void DecodeVector(const GpuFuture& gpu, const DecodeJob& job, IDecoder& decoder,
         out.frames.push_back(writer.take());
     else
         out.error = i18n::Text(i18n::S::DecodeFailed);
+    out.keepsMoving = decoder.keepsMoving();
 }
 
 // Archivo → decodificador → textura staging mapeada. Se ejecuta en un hilo de trabajo.
-DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, const std::stop_token& stop) {
+DecodeOutput Run(const GpuFuture& gpu, const DecodeJob& job, bool hdrOutput, bool dark, const std::stop_token& stop) {
     DecodeOutput out;
     out.path = job.path;
     out.kind = job.kind;
     out.hdrMode = hdrOutput;
+    out.dark = dark;
     VISOR_TRACE_SCOPE("Decode", TraceLoggingWideString(job.path.c_str() + job.path.find_last_of(L"\\/") + 1, "file"),
                       TraceLoggingBoolean(job.kind == DecodeKind::Preview, "preview"),
                       TraceLoggingBoolean(job.prefetch, "prefetch"), TraceLoggingInt32(job.priority, "priority"));
     const auto start = Clock::now();
     try {
         MappedFile file;
-        auto decoder = file.open(job.path) ? CreateDecoder(file.bytes(), file.handle(), stop) : nullptr;
+        auto decoder = file.open(job.path) ? CreateDecoder(file.bytes(), file.handle(), stop, dark) : nullptr;
         if (!file.bytes().data()) {
             out.error = i18n::Text(i18n::S::OpenFailed);
         } else if (!decoder) {
@@ -401,7 +403,7 @@ void DecodeScheduler::workerLoop(std::stop_token stop) {
             std::optional<UndividedScope> undivided;
             if (job.prefetch)
                 undivided.emplace();
-            return Run(gpu_, job, hdrOutput_, jobStop);
+            return Run(gpu_, job, hdrOutput_, dark_, jobStop);
         }();
         lock.lock();
 

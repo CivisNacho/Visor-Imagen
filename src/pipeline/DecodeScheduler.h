@@ -42,7 +42,9 @@ struct DecodeOutput {
     std::wstring error;
     bool skipped = false;  // Preview innecesaria: el formato no escala o la imagen ya cabe en pantalla
     bool hdrMode = false;  // decodificada para una pantalla HDR (setHdrOutput)
+    bool dark = false;     // decodificada para el modo oscuro (setDark)
     VectorRegion region{};  // Detail: la zona que cubre su único fotograma
+    bool keepsMoving = false;  // Detail: la animación sigue después de ese fotograma
     double ms = 0;
 };
 
@@ -70,6 +72,8 @@ public:
     bool idle();
     // Pantalla HDR: las imágenes HDR se decodifican en float 16 sin tone-mapping (desde el próximo trabajo).
     void setHdrOutput(bool on) { hdrOutput_ = on; }
+    // Modo oscuro: algunos SVG tienen otros colores para él (desde el próximo trabajo).
+    void setDark(bool on) { dark_ = on; }
 
 private:
     struct Running {
@@ -85,7 +89,7 @@ private:
 
     GpuFuture gpu_;
     std::function<void()> onResult_;
-    std::atomic<bool> hdrOutput_ = false;
+    std::atomic<bool> hdrOutput_ = false, dark_ = false;
     std::mutex mutex_;
     std::condition_variable_any wake_;
     std::vector<DecodeJob> queue_;

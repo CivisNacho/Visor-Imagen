@@ -122,11 +122,40 @@ Se dibuja entero al tamaño de la pantalla y, en cuanto se elige otro zoom, la z
 escala exacta (`DecodeKind::Detail`), así que se ve nítido hasta el 6400 %. Mientras llega se ve lo que había, ampliado. Al
 ajustar llena la ventana aunque su tamaño natural sea pequeño. Si el dibujo no se vería en el
 fondo del visor se le pone una hoja debajo: blanca a los oscuros en el tema oscuro, y oscura a los claros en el tema claro.
+Los diagramas hechos para fondo oscuro (cajas oscuras con texto claro y líneas pálidas) se quedan sobre el oscuro; si en
+la versión diminuta con la que se decide apenas hay líneas, se mira otra cuatro veces mayor.
 
-No se admiten: animaciones y scripts (se ve el dibujo fijo), archivos externos enlazados (solo imágenes incluidas en el
-propio SVG), las funciones de filtro de CSS (`filter: drop-shadow(...)`), `mix-blend-mode` ni las variables CSS definidas en
-el archivo (sí su valor de reserva, `var(--color, #ccc)`). Un texto cuya fuente no tenga algún carácter (chino, emojis) lo
-deja en blanco.
+Otros parches añaden lo que usan los programas de dibujo y la web: `<switch>`, `mix-blend-mode`, `transform`, `filter` y
+variables de CSS, recortes con formas (`clip-path: circle()`), entidades, SVG dentro de SVG, imágenes WebP, rellenos
+heredados (`context-fill`), máscaras (`mask-mode`, `mask-image` con degradados), degradados en `linearRGB`, trazos que no
+escalan (`vector-effect`) y las unidades que dependen de la fuente o de la ventana.
+Los filtros de lo que está girado se calculan sobre sus propios ejes, como en Chromium.
+
+El texto puede ir en curvas (por los dos lados), en vertical, con versalitas y otros ajustes de la fuente
+(`font-variant`, `font-feature-settings`), con sombras y subrayados de cualquier estilo, y con filtros, máscaras u opacidad
+solo en una parte. Lo colocan HarfBuzz y SheenBidi, así que el árabe, el hebreo y las escrituras de la India salen con sus
+letras unidas y en su orden, y los emojis, en color. Se usan las fuentes incluidas en el propio SVG (TTF, WOFF y WOFF2), y lo
+que falte en la pedida se busca en las demás de Windows.
+`ports/plutovg` corrige los trazos con una escala distinta en cada eje.
+
+También se dibuja el HTML incrustado (`<foreignObject>`), que es donde ponen sus textos Mermaid y draw.io: párrafos, listas,
+tablas (con celdas que ocupan varias columnas o filas), cajas flexibles (`flex`) y con posición, bordes, sombras, fondos
+(también los degradados cónicos que guarda así Figma) e imágenes. No es un navegador, ni pretende serlo: solo lo que aparece
+en imágenes reales. No hay formularios, barras de desplazamiento, rejillas (`grid`), flotantes, columnas, fórmulas MathML ni
+HTML en vertical.
+
+Las animaciones se reproducen, tanto las de SVG (`<animate>`, `<animateTransform>`, `<animateMotion>`, `<set>`) como las de
+CSS (`@keyframes`, `offset-path`). Cada fotograma es otra petición al proceso aislado, que conserva el documento abierto: se
+pide el del instante en que se va a ver y, si uno tarda más que un refresco, se saltan los que hagan falta en lugar de ir
+más despacio. Las que acaban dejan de gastar. Las que empiezan al pulsar (`begin="boton.click"`) empiezan al pulsar sobre la
+imagen: con cada petición van los clics que ha habido, y el proceso aislado los repite en su instante.
+
+Las imágenes incluidas en el propio SVG pueden ser PNG, JPEG, GIF, BMP, WebP, AVIF u otro SVG. Las WebP y AVIF las
+decodifica `Visor.exe` por encargo del proceso aislado, que así no lleva esos códecs.
+
+No se admiten los scripts, que tampoco ejecuta un navegador cuando el SVG es una imagen, ni los archivos externos
+enlazados. Los colores que dependen del tema (`light-dark()`, `prefers-color-scheme`) siguen el de Visor, también si cambia
+con la imagen abierta.
 
 ### Imágenes gigantes
 

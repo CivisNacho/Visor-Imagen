@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><g fill="teal">
+<rect x="10" y="10" width="80" height="60" style="mask-image:linear-gradient(90deg,black,transparent)"/>
+<rect x="110" y="10" width="80" height="60" style="mask:radial-gradient(circle,black 50%,transparent 60%)"/>
+<rect x="210" y="10" width="80" height="60" style="-webkit-mask-image:radial-gradient(black,transparent)"/>
+<g transform="rotate(20 340 40)" style="mask-image:linear-gradient(to bottom right,transparent,black 60%)"><rect x="310" y="10" width="60" height="60"/><circle cx="380" cy="60" r="15" fill="red"/></g>
+<text x="10" y="120" font-size="36" style="mask-image:linear-gradient(black 30%,transparent)">Difuminado</text>
+<rect x="210" y="90" width="80" height="60" style="mask:url(#m)"/><rect x="310" y="90" width="80" height="60" style="mask-image:url(#m)"/>
+<rect x="10" y="150" width="80" height="60" style="mask-image:radial-gradient(closest-side at 30% 40%,black,transparent)"/>
+<rect x="110" y="150" width="80" height="60" style="mask-image:radial-gradient(20px 30px at left,black 90%,transparent)"/>
+<rect x="210" y="170" width="80" height="60" style="mask-image:conic-gradient(black,transparent)"/>
+<rect x="310" y="170" width="80" height="60" style="mask-image:linear-gradient(white,black);mask-mode:luminance"/>
+<rect x="10" y="230" width="80" height="60" style="mask-image:none"/>
+<rect x="110" y="230" width="80" height="60" stroke="red" stroke-width="10" style="mask-image:linear-gradient(90deg,black,transparent)"/>
+</g><mask id="m"><circle cx="250" cy="120" r="20" fill="white"/><circle cx="350" cy="120" r="20" fill="white"/></mask></svg>

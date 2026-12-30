@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" width="400" height="300" font-family="Georgia" font-size="20">
+  <defs>
+    <filter id="sombra" x="-0.2" y="-0.2" width="1.4" height="1.4"><feDropShadow dx="2" dy="2" stdDeviation="1" flood-color="red"/></filter>
+    <path id="curva" d="M20 200q60-60 120 0t120 0"/>
+  </defs>
+  <text x="10" y="25" style="font-variant: small-caps">Versalitas Ñandú</text>
+  <text x="210" y="25" style="font-variant-numeric: lining-nums">0123456789</text>
+  <text x="210" y="50" style="font-variant-numeric: oldstyle-nums">0123456789</text>
+  <text x="10" y="50" font-family="Calibri" style="font-feature-settings: 'smcp', 'onum'">Ajustes 1234</text>
+  <text x="10" y="85">Una <tspan filter="url(#sombra)" fill="navy">parte</tspan> y <tspan opacity="0.3">otra</tspan> del texto</text>
+  <text x="10" y="115" text-decoration="underline" fill="green">verde <tspan fill="black" text-decoration="line-through">y negro</tspan></text>
+  <text x="200" y="115" textLength="180" lengthAdjust="spacingAndGlyphs">Estirado</text>
+  <use href="#curva" fill="none" stroke="silver"/>
+  <text><textPath href="#curva">Encima de la curva <tspan fill="crimson" x="190">aquí</tspan></textPath></text>
+  <text fill="teal"><textPath path="M20 250q60-60 120 0t120 0" side="right" startOffset="20">Por el otro lado</textPath></text>
+  <text x="330" y="150" writing-mode="vertical-rl" font-family="Yu Gothic" text-decoration="underline">縦書き、AVA</text>
+  <rect x="10" y="280" width="5lh" height="0.5ex" fill="orange"/><rect x="290" y="280" width="5ic" height="1rex" fill="purple"/>
+</svg>
