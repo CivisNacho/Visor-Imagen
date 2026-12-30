@@ -154,8 +154,7 @@ y Lab, sin comprimir o RLE; si no hay compuesta real se usa la miniatura.
 
 ### SVG
 
-Los dibuja en el proceso aislado, con las fuentes de Windows, [lunasvg-visor](https://github.com/CivisNacho/lunasvg-visor):
-nuestro fork de [lunasvg](https://github.com/sammycage/lunasvg), con su PlutoVG también modificado. La versión publicada no
+Los dibuja en el proceso aislado, con las fuentes de Windows, [lunasvg-visor](https://github.com/CivisNacho/lunasvg-visor): fork de [lunasvg](https://github.com/sammycage/lunasvg), con su PlutoVG también modificado. La versión publicada no
 tiene filtros: los del fork (desenfoques, sombras, matrices de color, iluminación, mezcla, turbulencia...) parten de la
 [PR 263](https://github.com/sammycage/lunasvg/pull/263) de Randalphwa, con el cálculo de los píxeles rehecho según la
 especificación y comparado con Chromium. `ports/lunasvg` y `ports/plutovg` apuntan al mismo commit del fork.
