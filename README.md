@@ -1,7 +1,61 @@
 # Visor
 
-Visor de imágenes para Windows 10/11 x64: C++20, Win32, Direct3D 11 + Direct2D, DirectComposition.
-Plan completo y fases: ver el plan de implementación del proyecto.
+Un visor de imágenes para Windows 10 y 11, rápido y ligero. Abre al instante, pasa de una imagen a otra sin tirones y
+enseña los formatos de hoy, con sus colores y su HDR.
+
+- **Muchos formatos:** JPEG, PNG, GIF, WebP, AVIF, JPEG XL, HEIC, PSD, SVG, TIFF y más, también los animados.
+- **Rápido:** decodifica en varios hilos, dibuja con la GPU y precarga las imágenes vecinas.
+- **SVG de verdad:** nítido a cualquier zoom, con texto en cualquier escritura, filtros y animaciones.
+- **Color fiel:** perfiles ICC, el perfil de la pantalla y salida HDR.
+- **Imágenes gigantes:** hasta un gigapíxel.
+- **Seguro:** los formatos más delicados se abren en un proceso aislado. No se conecta a Internet.
+- **En diez idiomas,** con tema claro y oscuro.
+
+## Descargar
+
+En [Releases](https://github.com/CivisNacho/Visor-Imagen/releases/latest) está el instalador para Windows de 64 bits. No
+pide permisos de administrador. No está firmado, así que Windows puede avisar al abrirlo: «Más información» > «Ejecutar de
+todas formas».
+
+## Uso
+
+`Visor.exe [archivo]`, arrastrar y soltar, o Ctrl+O.
+
+Idioma de la interfaz: el de visualización de Windows, si es español, inglés, francés, alemán, italiano, portugués,
+chino tradicional o simplificado, japonés o hindi (en cualquier otro, inglés). Para forzarlo:
+`Visor.exe --lang en [archivo]` (`es`, `en`, `fr`, `de`, `it`, `pt`, `zh-Hant`, `zh-Hans`, `ja`, `hi`).
+Los textos están en `src/i18n/Strings.def`: una línea por texto y una columna por idioma.
+
+### Atajos
+
+| Tecla / ratón | Acción |
+|---|---|
+| `→` `Espacio` `AvPág` / `←` `Retroceso` `RePág` | Imagen siguiente / anterior |
+| `Inicio` / `Fin` | Primera / última imagen |
+| Botones laterales del ratón | Anterior / siguiente |
+| Rueda | Zoom en el cursor |
+| Arrastrar | Paneo |
+| Doble clic | Ajustar ↔ 100 % |
+| `R` | Rotar vista 90° a la derecha (no modifica el archivo) |
+| `0` / `1` | Ajustar / 100 % |
+| `+` / `-` | Zoom |
+| `F` / `F11`, `Esc` | Pantalla completa |
+| `I` | Panel de información (archivo, imagen y EXIF de la cámara) |
+| `F1` / `H` | Atajos de teclado |
+| `Supr` | Enviar a la papelera (recuperable; Ctrl+Z en el Explorador lo deshace) |
+
+### Visor predeterminado
+
+```bash
+Visor.exe --register
+```
+
+Registra Visor para el usuario actual (HKCU, sin administrador) como aplicación de imágenes: un
+ProgID por formato, «Abrir con» y `RegisteredApplications`. Windows no permite que una aplicación se
+ponga como predeterminada por su cuenta, así que a continuación se abre Configuración > Aplicaciones
+predeterminadas > Visor, donde se elige para cada formato (o «Establecer valor predeterminado»).
+Si se mueve `Visor.exe`, al abrirlo desde la nueva ruta se actualiza el registro. `--unregister` lo
+borra todo.
 
 ## Compilar
 
@@ -17,15 +71,6 @@ cmake --build --preset x64-release
 
 Salida: `build/x64/Release/Visor.exe`.
 
-## Uso
-
-`Visor.exe [archivo]`, arrastrar y soltar, o Ctrl+O.
-
-Idioma de la interfaz: el de visualización de Windows, si es español, inglés, francés, alemán, italiano, portugués,
-chino tradicional o simplificado, japonés o hindi (en cualquier otro, inglés). Para forzarlo:
-`Visor.exe --lang en [archivo]` (`es`, `en`, `fr`, `de`, `it`, `pt`, `zh-Hant`, `zh-Hans`, `ja`, `hi`).
-Los textos están en `src/i18n/Strings.def`: una línea por texto y una columna por idioma.
-
 ### Instalador
 
 `packaging\make-setup.ps1` genera `build\setup\VisorSetup-<versión>-x64.exe`: un solo archivo que instala Visor en
@@ -37,20 +82,9 @@ las casillas empiezan como esté configurado y la copia anterior se sustituye; s
 Sin ventanas: `VisorSetup.exe /silent [/default] [/background]` y `VisorUninstall.exe /silent`. No está firmado, así
 que SmartScreen avisa si se descarga de Internet. El código está en `src/setup`.
 
-### Visor predeterminado
+## Formatos
 
-```bash
-build\x64\Release\Visor.exe --register
-```
-
-Registra Visor para el usuario actual (HKCU, sin administrador) como aplicación de imágenes: un
-ProgID por formato, «Abrir con» y `RegisteredApplications`. Windows no permite que una aplicación se
-ponga como predeterminada por su cuenta, así que a continuación se abre Configuración > Aplicaciones
-predeterminadas > Visor, donde se elige para cada formato (o «Establecer valor predeterminado»).
-Si se mueve `Visor.exe`, al abrirlo desde la nueva ruta se actualiza el registro. `--unregister` lo
-borra todo.
-
-Formatos: JPEG (incl. CMYK), PNG, APNG, GIF, WebP, AVIF y JPEG XL (estáticos y animados), HEIC,
+JPEG (incl. CMYK), PNG, APNG, GIF, WebP, AVIF y JPEG XL (estáticos y animados), HEIC,
 PSD/PSB, SVG y SVGZ, y vía WIC TIFF, BMP, ICO, JPEG XR y DDS (los TIFF que WIC no abre, como YCbCr sin comprimir,
 CIELAB o de 2–7 bits, pasan a libtiff). Se respeta la orientación EXIF (y `irot`/`imir` en AVIF) y los
 perfiles ICC embebidos se convierten a sRGB con Little CMS (las imágenes sRGB van por el camino
@@ -60,6 +94,13 @@ AVIF se convierte en la GPU desde los planos YUV de dav1d (8–12 bits, BT.601/7
 limitado o completo) con un shader propio (`src/render/Yuv.hlsl`). El contenido HDR (PQ/HLG, gama
 BT.2020 o P3) se lleva a SDR con la misma curva en AVIF y JPEG XL: blanco de referencia 203 nits,
 rodilla al 75 % y pico de 1000 nits salvo que los metadatos digan otro.
+
+## Cómo funciona
+
+### Carpeta y vecinas
+
+Al abrir un archivo se lista su carpeta (orden natural, como el Explorador) y se vigilan los cambios.
+Las imágenes vecinas (±2) se precargan en VRAM: pasar a la siguiente cuesta un frame.
 
 ### Color y HDR
 
@@ -97,7 +138,7 @@ Administrador de tareas. No está disponible en el paquete MSIX. `--unregister` 
 
 ### Decodificación aislada
 
-PSD/PSB (parser propio), HEIC (libheif + libde265, en DLL por ser LGPL), SVG (lunasvg) y los TIFF que
+PSD/PSB (parser propio), HEIC (libheif + libde265, en DLL por ser LGPL), SVG (lunasvg-visor) y los TIFF que
 WIC rechaza (libtiff, primera página) se decodifican en
 `VisorDecode.exe`, un proceso aparte con token restringido de integridad baja, sin acceso a win32k,
 sin código dinámico ni procesos hijo, y dentro de un job object (memoria acotada, sin UI, se cierra
@@ -176,25 +217,6 @@ completa (en 24 MP, ~100 ms frente a ~180 ms). Solo valen las marcadas como vist
 (MP Type 0x010001/0x010002) en color: se ignoran las previas con otra proporción (bandas negras), la
 segunda vista de los estéreo y el gain map en grises de los JPEG HDR de iPhone y Android (Ultra HDR).
 
-Al abrir un archivo se lista su carpeta (orden natural, como el Explorador) y se vigilan los cambios.
-Las imágenes vecinas (±2) se precargan en VRAM: pasar a la siguiente cuesta un frame.
-
-| Tecla / ratón | Acción |
-|---|---|
-| `→` `Espacio` `AvPág` / `←` `Retroceso` `RePág` | Imagen siguiente / anterior |
-| `Inicio` / `Fin` | Primera / última imagen |
-| Botones laterales del ratón | Anterior / siguiente |
-| Rueda | Zoom en el cursor |
-| Arrastrar | Paneo |
-| Doble clic | Ajustar ↔ 100 % |
-| `R` | Rotar vista 90° a la derecha (no modifica el archivo) |
-| `0` / `1` | Ajustar / 100 % |
-| `+` / `-` | Zoom |
-| `F` / `F11`, `Esc` | Pantalla completa |
-| `I` | Panel de información (archivo, imagen y EXIF de la cámara) |
-| `F1` / `H` | Atajos de teclado |
-| `Supr` | Enviar a la papelera (recuperable; Ctrl+Z en el Explorador lo deshace) |
-
 ### Interfaz
 
 Sigue el modo claro u oscuro de las aplicaciones de Windows, también a pantalla completa, y cambia al momento si se
@@ -241,7 +263,7 @@ cmake --build --preset x64-profile
 administrador; las trazas se abren con Windows Performance Analyzer (Windows ADK).
 
 ```powershell
-.\tools\perfil.ps1 -Carpeta D:\Ilustraciones
+.\tools\perfil.ps1 -Carpeta C:\ruta\a\tus\imagenes
 ```
 
 Con `-SoloMarcadores` graba únicamente las fases, sin administrador ni WPA (el usuario debe pertenecer al grupo
@@ -280,8 +302,16 @@ del arranque.
 robar el foco), guarda el frame como PNG y sale. Sirve para pruebas de regresión visual.
 
 Las pruebas de humo hacen eso con cada imagen de `tests/images` y de los corpus de fuzzing (el
-proceso debe terminar bien; los PNG quedan en `buildd	est-dumps`):
+proceso debe terminar bien; los PNG quedan en `build\x64\test-dumps`):
 
 ```bash
 ctest --preset x64
 ```
+
+## Licencia y créditos
+
+El código de Visor tiene licencia [MIT](LICENSE).
+
+Visor usa bibliotecas de otros autores; la lista y sus licencias están en [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+El motor de SVG, [lunasvg-visor](https://github.com/CivisNacho/lunasvg-visor), es un fork de
+[LunaSVG](https://github.com/sammycage/lunasvg), de Samuel Ugochukwu.
