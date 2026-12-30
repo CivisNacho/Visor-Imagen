@@ -1,15 +1,12 @@
-# plutovg con lo que necesita lunasvg para dibujar como un navegador: la anchura de los trazos se deforma con la escala
-# (scale(4, 1), skewX...), los nombres de las fuentes no distinguen mayúsculas, se puede preguntar si una fuente tiene un
-# carácter y leer sus datos, y un trazo discontinuo de longitud disparatada no se queda dibujando guiones sin fin.
+# El plutovg modificado que va dentro del fork de lunasvg: el mismo commit que en ports/lunasvg.
 vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
-    REPO sammycage/plutovg
-    REF "v${VERSION}"
-    SHA512 57349751bfc9020e63042f472d828ddc509f724d0c82cdaf34e2047f6333de192c5a4cc6aed376e98a000bd68b3b05f1c00ca84bf7163a16c6c2860bc33fb8d0
-    HEAD_REF main
-    PATCHES
-        0001-trazo-y-fuentes.patch
+    REPO CivisNacho/lunasvg-visor
+    REF 399a0d36ba46915491d6deeb3bf6ed62930de06f
+    SHA512 298e4d5ca2771ab1d22936f9ce3e6ff06ee5cc50944cf4fa4ff88eeab86f877bf145cec7a7488af80bb0ee885fe78bed07a8d513cf6df856a0b446dfd44c8834
+    HEAD_REF visor
 )
+set(SOURCE_PATH "${SOURCE_PATH}/plutovg")
 
 vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS
     INVERTED_FEATURES

@@ -113,10 +113,11 @@ y Lab, sin comprimir o RLE; si no hay compuesta real se usa la miniatura.
 
 ### SVG
 
-Los dibuja [lunasvg](https://github.com/sammycage/lunasvg) en el proceso aislado, con las fuentes de Windows. La versión
-publicada no tiene filtros: `ports/lunasvg` se los añade (desenfoques, sombras, matrices de color, iluminación, mezcla,
-turbulencia...) con un parche que parte de su [PR 263](https://github.com/sammycage/lunasvg/pull/263), con el cálculo de
-los píxeles rehecho según la especificación y comparado con Chromium.
+Los dibuja en el proceso aislado, con las fuentes de Windows, [lunasvg-visor](https://github.com/CivisNacho/lunasvg-visor):
+nuestro fork de [lunasvg](https://github.com/sammycage/lunasvg), con su PlutoVG también modificado. La versión publicada no
+tiene filtros: los del fork (desenfoques, sombras, matrices de color, iluminación, mezcla, turbulencia...) parten de la
+[PR 263](https://github.com/sammycage/lunasvg/pull/263) de Randalphwa, con el cálculo de los píxeles rehecho según la
+especificación y comparado con Chromium. `ports/lunasvg` y `ports/plutovg` apuntan al mismo commit del fork.
 
 Se dibuja entero al tamaño de la pantalla y, en cuanto se elige otro zoom, la zona visible otra vez a la
 escala exacta (`DecodeKind::Detail`), así que se ve nítido hasta el 6400 %. Mientras llega se ve lo que había, ampliado. Al
@@ -125,7 +126,7 @@ fondo del visor se le pone una hoja debajo: blanca a los oscuros en el tema oscu
 Los diagramas hechos para fondo oscuro (cajas oscuras con texto claro y líneas pálidas) se quedan sobre el oscuro; si en
 la versión diminuta con la que se decide apenas hay líneas, se mira otra cuatro veces mayor.
 
-Otros parches añaden lo que usan los programas de dibujo y la web: `<switch>`, `mix-blend-mode`, `transform`, `filter` y
+El fork añade además lo que usan los programas de dibujo y la web: `<switch>`, `mix-blend-mode`, `transform`, `filter` y
 variables de CSS, recortes con formas (`clip-path: circle()`), entidades, SVG dentro de SVG, imágenes WebP, rellenos
 heredados (`context-fill`), máscaras (`mask-mode`, `mask-image` con degradados), degradados en `linearRGB`, trazos que no
 escalan (`vector-effect`) y las unidades que dependen de la fuente o de la ventana.
@@ -136,7 +137,7 @@ El texto puede ir en curvas (por los dos lados), en vertical, con versalitas y o
 solo en una parte. Lo colocan HarfBuzz y SheenBidi, así que el árabe, el hebreo y las escrituras de la India salen con sus
 letras unidas y en su orden, y los emojis, en color. Se usan las fuentes incluidas en el propio SVG (TTF, WOFF y WOFF2), y lo
 que falte en la pedida se busca en las demás de Windows.
-`ports/plutovg` corrige los trazos con una escala distinta en cada eje.
+El fork corrige también los trazos con una escala distinta en cada eje.
 
 También se dibuja el HTML incrustado (`<foreignObject>`), que es donde ponen sus textos Mermaid y draw.io: párrafos, listas,
 tablas (con celdas que ocupan varias columnas o filas), cajas flexibles (`flex`) y con posición, bordes, sombras, fondos

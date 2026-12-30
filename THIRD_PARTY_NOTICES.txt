@@ -15,7 +15,7 @@ WIL             MIT                                   https://github.com/microso
 libheif         LGPL-3.0 (DLL: heif.dll)              https://github.com/strukturag/libheif
 libde265        LGPL-3.0 (DLL: libde265.dll)          https://github.com/strukturag/libde265
 libtiff         libtiff License (BSD-like)            https://libtiff.gitlab.io/libtiff
-lunasvg         MIT (modificada: ports/lunasvg)       https://github.com/sammycage/lunasvg
+lunasvg         MIT (modificada: lunasvg-visor)       https://github.com/sammycage/lunasvg
 PlutoVG         MIT, con partes de FreeType (FTL)     https://github.com/sammycage/plutovg
 HarfBuzz        Old MIT                               https://github.com/harfbuzz/harfbuzz
 SheenBidi       Apache 2.0                            https://github.com/Tehreer/SheenBidi
@@ -26,11 +26,19 @@ fuente está en las direcciones indicadas (versiones del baseline de vcpkg en vc
 
 Portions of this software are copyright © 1996-2014 The FreeType Project (https://freetype.org). All rights reserved.
 
+El motor de SVG es un fork de lunasvg y PlutoVG: https://github.com/CivisNacho/lunasvg-visor (los autores de cada parte
+están en su THIRD_PARTY.md). Sus filtros parten de https://github.com/sammycage/lunasvg/pull/263, de Randalphwa, y
+feTurbulence, del código de referencia de la especificación:
+
+This software includes material derived from Filter Effects Module Level 1 (https://www.w3.org/TR/filter-effects-1/) and
+Scalable Vector Graphics (SVG) 1.1 (https://www.w3.org/TR/SVG11/). Copyright © W3C® (MIT, ERCIM, Keio, Beihang).
+License: https://www.w3.org/copyright/software-license-2023/
+
 --- lunasvg, PlutoVG ---
 
 MIT License
 
-Copyright (c) 2020-2025 Samuel Ugochukwu <sammycageagle@gmail.com>
+Copyright (c) 2020-2026 Samuel Ugochukwu <sammycageagle@gmail.com>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

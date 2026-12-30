@@ -1,9 +1,9 @@
 {
   "name": "lunasvg",
   "version": "3.5.0",
-  "port-version": 3,
+  "port-version": 4,
   "description": "lunasvg con filtros SVG, texto de cualquier escritura y HTML dentro del dibujo",
-  "homepage": "https://github.com/sammycage/lunasvg",
+  "homepage": "https://github.com/CivisNacho/lunasvg-visor",
   "license": "MIT",
   "dependencies": [
     {
