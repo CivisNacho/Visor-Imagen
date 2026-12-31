@@ -270,18 +270,20 @@ Con `-SoloMarcadores` graba únicamente las fases, sin administrador ni WPA (el 
 
 ## Fuzzing
 
-Fuzzers con libFuzzer y AddressSanitizer de MSVC para el parser PSD y el lector EXIF:
+Fuzzers con libFuzzer y AddressSanitizer de MSVC para el parser PSD, el lector EXIF y los decodificadores que
+corren dentro de Visor.exe sin aislar (`fuzz_decode`: JPEG, PNG/APNG, GIF, WebP, AVIF, JPEG XL y WIC):
 
 ```bash
 cmake --preset x64-fuzz
 ```
 
 ```bash
-cmake --build --preset x64-fuzz --target fuzz_psd fuzz_exif
+cmake --build --preset x64-fuzz --target fuzz_psd fuzz_exif fuzz_decode
 ```
 
 Para ejecutarlos, la carpeta `VC\Tools\MSVC\<versión>\bin\Hostx64\x64` debe estar en el `PATH`
-(runtime de ASan), p. ej. `build\fuzz\Release\fuzz_psd.exe -max_len=65536 corpus\psd`.
+(runtime de ASan), p. ej. `build\fuzz\Release\fuzz_psd.exe -max_len=65536 corpus\psd`. En `fuzz\regressions`
+quedan los archivos que encontraron fallos, para repetirlos con el fuzzer que corresponda.
 
 ## Pruebas visuales
 

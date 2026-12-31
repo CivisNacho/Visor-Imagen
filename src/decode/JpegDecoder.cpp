@@ -90,7 +90,11 @@ bool DecompressRows(std::span<const uint8_t> bytes, JSAMPARRAY rows, uint32_t wi
 }
 
 // Por debajo de esto (píxeles de salida) arrancar hilos y repetir cabeceras no compensa.
+#ifdef VISOR_FUZZ
+constexpr uint64_t kStripsFromPixels = 1'000;  // el fuzzer llega a esta vía con archivos pequeños
+#else
 constexpr uint64_t kStripsFromPixels = 1'000'000;
+#endif
 
 // JPEG secuencial con marcadores de reinicio: cada intervalo empieza con la predicción DC a cero, así que una
 // franja de filas de MCU que empiece en uno se decodifica como un JPEG aparte (la cabecera con otra altura y

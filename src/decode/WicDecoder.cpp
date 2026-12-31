@@ -5,6 +5,7 @@
 
 #include <propvarutil.h>
 
+#include <algorithm>
 #include <cstring>
 
 namespace {
@@ -105,8 +106,18 @@ bool WicDecoder::decode(const DecodeTarget& target, uint32_t denominator, const 
     wil::com_ptr<IWICBitmapSource> source;
     if (!transform) {
         // Camino directo: el conversor de WIC escribe BGRA premultiplicado en la textura.
-        return SUCCEEDED(WICConvertBitmapSource(GUID_WICPixelFormat32bppPBGRA, frame_.get(), source.put())) &&
-               SUCCEEDED(source->CopyPixels(nullptr, target.pitch, target.pitch * height, target.data));
+        if (FAILED(WICConvertBitmapSource(GUID_WICPixelFormat32bppPBGRA, frame_.get(), source.put())))
+            return false;
+        // Por bandas: el tamaño del búfer de CopyPixels es de 32 bits, y una imagen teselada llega a 4 GB.
+        const UINT bandRows = std::max(1u, UINT((1u << 30) / target.pitch));
+        for (UINT y = 0; y < height; y += bandRows) {
+            if (stop.stop_requested())
+                return false;
+            const WICRect band{0, INT(y), INT(width), INT(std::min(bandRows, height - y))};
+            if (FAILED(source->CopyPixels(&band, target.pitch, target.pitch * UINT(band.Height), target.data + size_t(y) * target.pitch)))
+                return false;
+        }
+        return true;
     }
     const UINT stride = width * 4;
     std::vector<uint8_t> bgra(size_t(stride) * height);

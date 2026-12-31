@@ -74,25 +74,6 @@ FrameResult GifDecoder::decodeNextFrame(const DecodeTarget& target, uint32_t& de
         return end();
     const auto frameWidth = uint32_t(desc.Width);
     const auto frameHeight = uint32_t(desc.Height);
-    indices_.assign(size_t(frameWidth) * frameHeight, 0);
-    const auto readLine = [&](uint32_t y) {
-        return DGifGetLine(gif_, indices_.data() + size_t(y) * frameWidth, int(frameWidth)) != GIF_ERROR;
-    };
-    if (desc.Interlace) {
-        static const uint32_t offsets[] = {0, 4, 2, 1};
-        static const uint32_t jumps[] = {8, 8, 4, 2};
-        for (int pass = 0; pass < 4; ++pass) {
-            for (uint32_t y = offsets[pass]; y < frameHeight; y += jumps[pass]) {
-                if (!readLine(y))
-                    return end();
-            }
-        }
-    } else {
-        for (uint32_t y = 0; y < frameHeight; ++y) {
-            if (!readLine(y))
-                return end();
-        }
-    }
 
     const size_t canvasRow = size_t(width_) * 4;
     if (canvas_.empty())
@@ -119,13 +100,20 @@ FrameResult GifDecoder::decodeNextFrame(const DecodeTarget& target, uint32_t& de
     if (gcb.DisposalMode == DISPOSE_PREVIOUS)
         previous_ = canvas_;
 
+    // Fila a fila: el fotograma puede declarar hasta 65535 × 65535 sobre un lienzo pequeño, y solo se guarda una fila
+    // de índices. Las que caen fuera del lienzo se leen igual, para seguir en el flujo LZW.
     clip(desc.Left, desc.Top, desc.Width, desc.Height, x0, y0, x1, y1);
-    for (uint32_t y = y0; y < y1; ++y) {
-        // Left/Top pueden ser negativos tras el recorte: índices en aritmética con signo.
-        const uint8_t* src = indices_.data() + size_t(int(y) - desc.Top) * frameWidth;
-        uint8_t* dst = canvas_.data() + y * canvasRow;
+    indices_.resize(frameWidth);
+    const auto paintLine = [&](uint32_t frameY) {
+        if (stop.stop_requested() || DGifGetLine(gif_, indices_.data(), int(frameWidth)) == GIF_ERROR)
+            return false;
+        // Left/Top pueden dejar la fila fuera tras el recorte: índices en aritmética con signo.
+        const int y = desc.Top + int(frameY);
+        if (y < int(y0) || y >= int(y1))
+            return true;
+        uint8_t* dst = canvas_.data() + size_t(y) * canvasRow;
         for (uint32_t x = x0; x < x1; ++x) {
-            const int index = src[int(x) - desc.Left];
+            const int index = indices_[size_t(int(x) - desc.Left)];
             if (index == gcb.TransparentColor || index >= colors->ColorCount)
                 continue;
             const GifColorType& c = colors->Colors[index];
@@ -134,6 +122,22 @@ FrameResult GifDecoder::decodeNextFrame(const DecodeTarget& target, uint32_t& de
             p[1] = c.Green;
             p[2] = c.Red;
             p[3] = 255;
+        }
+        return true;
+    };
+    if (desc.Interlace) {
+        static const uint32_t offsets[] = {0, 4, 2, 1};
+        static const uint32_t jumps[] = {8, 8, 4, 2};
+        for (int pass = 0; pass < 4; ++pass) {
+            for (uint32_t y = offsets[pass]; y < frameHeight; y += jumps[pass]) {
+                if (!paintLine(y))
+                    return end();
+            }
+        }
+    } else {
+        for (uint32_t y = 0; y < frameHeight; ++y) {
+            if (!paintLine(y))
+                return end();
         }
     }
     lastDisposal_ = gcb.DisposalMode;

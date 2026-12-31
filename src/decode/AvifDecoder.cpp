@@ -71,8 +71,8 @@ bool AvifDecoder::readInfo(ImageInfo& info) {
         return false;
     needsTransform_ = image->icc.size > 0 &&
                       ColorTransform::Create({image->icc.data, image->icc.size}, ColorInput::Bgra8) != nullptr;
-    info.width = image->width;
-    info.height = image->height;
+    width_ = info.width = image->width;
+    height_ = info.height = image->height;
     info.hasAlpha = decoder_->alphaPresent;
     info.animated = decoder_->imageCount > 1;
     info.orientation = Orientation(image);
@@ -124,6 +124,8 @@ bool AvifDecoder::yuvLayout(uint32_t denominator, YuvLayout& layout) {
     if (image->clli.maxCLL > 0)
         layout.peakNits = float(image->clli.maxCLL);
     layout.alphaPremultiplied = image->alphaPremultiplied;
+    depth_ = image->depth;
+    yuvFormat_ = uint32_t(image->yuvFormat);
     gpu_ = true;
     return true;
 }
@@ -131,7 +133,11 @@ bool AvifDecoder::yuvLayout(uint32_t denominator, YuvLayout& layout) {
 // Copia el fotograma actual al destino: planos tal cual, o BGRA convertido por libavif.
 bool AvifDecoder::write(const DecodeTarget& target) {
     const avifImage* image = decoder_->image;
+    if (image->width != width_ || image->height != height_)
+        return false;
     if (gpu_) {
+        if (image->depth != depth_ || uint32_t(image->yuvFormat) != yuvFormat_)
+            return false;
         const size_t sample = image->depth > 8 ? 2 : 1;
         const auto copyPlane = [&](const uint8_t* src, uint32_t srcStride, uint8_t* dst, uint32_t dstStride,
                                    uint32_t width, uint32_t height) {

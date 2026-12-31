@@ -245,4 +245,17 @@ if(VISOR_FUZZ)
     target_link_options(fuzz_${_fuzz} PRIVATE /DEBUG /INCREMENTAL:NO)
     target_link_libraries(fuzz_${_fuzz} PRIVATE ${TURBOJPEG} lcms2::lcms2)
   endforeach()
+  # Los decodificadores que corren dentro de Visor.exe, sin aislar.
+  add_executable(fuzz_decode fuzz/fuzz_decode.cpp src/decode/AvifDecoder.cpp src/decode/JxlImageDecoder.cpp
+                 src/decode/ColorManager.cpp src/decode/Exif.cpp src/decode/GifDecoder.cpp src/decode/JpegDecoder.cpp
+                 src/decode/JpegSplit.cpp src/decode/Parallel.cpp src/decode/PngDecoder.cpp src/decode/WebpDecoder.cpp
+                 src/decode/WicDecoder.cpp)
+  visor_defaults(fuzz_decode)
+  target_compile_options(fuzz_decode PRIVATE /fsanitize=address /fsanitize=fuzzer /Zi)
+  # libjxl es estático y sin ASan: sin las anotaciones de contenedores, que exigen que todo el binario las tenga.
+  target_compile_definitions(fuzz_decode PRIVATE _DISABLE_VECTOR_ANNOTATION _DISABLE_STRING_ANNOTATION
+                             VISOR_FUZZ)  # umbrales bajos: el JPEG por franjas con archivos pequeños
+  target_link_options(fuzz_decode PRIVATE /DEBUG /INCREMENTAL:NO)
+  target_link_libraries(fuzz_decode PRIVATE ${TURBOJPEG} $<IF:$<TARGET_EXISTS:spng::spng>,spng::spng,spng::spng_static>
+                        WIL::WIL WebP::webp WebP::webpdemux GIF::GIF lcms2::lcms2 avif libjxl windowscodecs propsys shlwapi)
 endif()

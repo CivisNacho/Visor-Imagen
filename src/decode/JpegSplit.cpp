@@ -14,10 +14,16 @@
 
 namespace {
 
+#ifdef VISOR_FUZZ
+// El fuzzer llega a esta vía con archivos pequeños.
+constexpr size_t kMinScanBytes = 256;
+constexpr size_t kMinPieceBytes = 32;
+#else
 // Con menos datos, repartirlos y leerlos dos veces no compensa.
 constexpr size_t kMinScanBytes = 256 * 1024;
 // Cada trozo tiene que ser mucho más largo que lo que tarda en resincronizarse el código.
 constexpr size_t kMinPieceBytes = 16 * 1024;
+#endif
 constexpr uint32_t kCheckpointMcus = 16;  // cada cuántas MCU se apunta la posición
 constexpr uint32_t kMaxBlocks = 10;       // por MCU, según la norma
 

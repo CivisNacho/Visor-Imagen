@@ -30,4 +30,7 @@ private:
     bool hdr_ = false;
     bool needsTransform_ = false;
     uint32_t framesDecoded_ = 0;
+    // Lo que se reservó en el destino. La cabecera (av1C, ispe) puede no coincidir con el flujo AV1, y libavif adopta
+    // la profundidad y el submuestreo del flujo: cada fotograma se comprueba antes de copiarlo.
+    uint32_t width_ = 0, height_ = 0, depth_ = 0, yuvFormat_ = 0;
 };

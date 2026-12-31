@@ -170,7 +170,9 @@ bool HostProcess::call(const HostRequest& request, HostReply& reply, const std::
 bool HostProcess::lendImage(uint64_t bytes, const std::stop_token& stop) {
     HostRequest request;
     request.op = HostOp::Image;
-    const auto encodedSection = CreateSection(bytes);
+    // El tamaño lo dice el hijo, que lee un archivo cualquiera: no se le da más que lo que cabe en un SVG descomprimido.
+    constexpr uint64_t kMaxEncodedBytes = uint64_t(512) << 20;
+    const auto encodedSection = bytes && bytes <= kMaxEncodedBytes ? CreateSection(bytes) : wil::unique_handle{};
     request.handle = encodedSection ? share(encodedSection.get(), FILE_MAP_READ | FILE_MAP_WRITE) : 0;
     if (!request.handle)
         return transfer(&request, sizeof(request), true);  // sin sitio para ella: el hijo sigue sin la imagen
@@ -187,7 +189,11 @@ bool HostProcess::lendImage(uint64_t bytes, const std::stop_token& stop) {
     ImageInfo info;
     // Sin archivo, los formatos del proceso aislado no se abren: un SVG no puede pedir otro.
     const auto decoder = CreateDecoder(encoded, nullptr, stop);
-    if (decoder && SafeReadInfo(*decoder, info) && info.width && info.height)
+    // Como mucho una textura: el pitch cabe en 32 bits y la sección no pasa de 1 GB.
+    constexpr uint32_t kMaxSide = 16384;
+    constexpr uint64_t kMaxPixels = 100'000'000;
+    if (decoder && SafeReadInfo(*decoder, info) && info.width && info.height && info.width <= kMaxSide &&
+        info.height <= kMaxSide && uint64_t(info.width) * info.height <= kMaxPixels)
         pixels = CreateSection(uint64_t(info.width) * info.height * 4);
     if (const wil::unique_mapview_ptr<uint8_t> view(
             pixels ? static_cast<uint8_t*>(MapViewOfFile(pixels.get(), FILE_MAP_WRITE, 0, 0, 0)) : nullptr); view) {

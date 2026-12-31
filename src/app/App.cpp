@@ -1197,6 +1197,10 @@ void App::onDecoded() {
             continue;
         }
         if (!out.error.empty()) {
+            // Una completa que falla sin vista previa (la pedida se hizo completa al no poder reducirse): ya no llegará
+            // ninguna, y --dump no debe esperarla.
+            if (out.kind == DecodeKind::Full && !cache_->preview(out.path))
+                noPreview_.insert(out.path);
             errors_[out.path] = std::move(out.error);
             continue;
         }
