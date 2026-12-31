@@ -1,44 +1,117 @@
-Visor usa las siguientes librerías de terceros:
+Visor usa las siguientes librerías de terceros. Cada una se distribuye con la licencia
+indicada; el texto completo de cada licencia aparece más abajo, una vez por tipo de licencia.
 
-libjpeg-turbo   IJG License + Modified BSD + zlib    https://libjpeg-turbo.org
-libspng         BSD 2-Clause                          https://libspng.org
-zlib-ng         zlib License                          https://github.com/zlib-ng/zlib-ng
-libwebp         BSD 3-Clause                          https://chromium.googlesource.com/webm/libwebp
-giflib          MIT                                   https://giflib.sourceforge.net
-Little CMS      MIT                                   https://www.littlecms.com
-libavif         BSD 2-Clause                          https://github.com/AOMediaCodec/libavif
-dav1d           BSD 2-Clause                          https://code.videolan.org/videolan/dav1d
-libjxl          BSD 3-Clause                          https://github.com/libjxl/libjxl
-Highway         Apache 2.0 / BSD 3-Clause             https://github.com/google/highway
-Brotli          MIT                                   https://github.com/google/brotli
-WIL             MIT                                   https://github.com/microsoft/wil
-libheif         LGPL-3.0 (DLL: heif.dll)              https://github.com/strukturag/libheif
-libde265        LGPL-3.0 (DLL: libde265.dll)          https://github.com/strukturag/libde265
-libtiff         libtiff License (BSD-like)            https://libtiff.gitlab.io/libtiff
-lunasvg         MIT (modificada: lunasvg-visor)       https://github.com/sammycage/lunasvg
-PlutoVG         MIT, con partes de FreeType (FTL)     https://github.com/sammycage/plutovg
-HarfBuzz        Old MIT                               https://github.com/harfbuzz/harfbuzz
-SheenBidi       Apache 2.0                            https://github.com/Tehreer/SheenBidi
+Librería          Licencia                              Fuente
+libjpeg-turbo     IJG + BSD-3-Clause + zlib             https://libjpeg-turbo.org
+libspng           BSD-2-Clause (+ PNG Reference Lib. 2) https://libspng.org
+zlib-ng           Zlib                                  https://github.com/zlib-ng/zlib-ng
+libwebp           BSD-3-Clause                          https://chromium.googlesource.com/webm/libwebp
+giflib            MIT                                   https://giflib.sourceforge.net
+Little CMS        MIT                                   https://www.littlecms.com
+libavif           BSD-2-Clause                          https://github.com/AOMediaCodec/libavif
+dav1d             BSD-2-Clause                          https://code.videolan.org/videolan/dav1d
+libjxl            BSD-3-Clause                          https://github.com/libjxl/libjxl
+Highway           Apache-2.0 o BSD-3-Clause (a elegir)  https://github.com/google/highway
+Brotli            MIT                                   https://github.com/google/brotli
+WIL               MIT                                   https://github.com/microsoft/wil
+libheif           LGPL-3.0 (DLL: heif.dll)              https://github.com/strukturag/libheif
+libde265          LGPL-3.0 (DLL: libde265.dll)          https://github.com/strukturag/libde265
+libtiff           Licencia de libtiff (tipo BSD)        https://libtiff.gitlab.io/libtiff
+lunasvg-visor     MIT (fork de lunasvg, modificado)     https://github.com/CivisNacho/lunasvg-visor
+PlutoVG           MIT, con partes de FreeType (FTL)     https://github.com/sammycage/plutovg
+HarfBuzz          MIT ("Old MIT")                       https://github.com/harfbuzz/harfbuzz
+SheenBidi         Apache-2.0                            https://github.com/Tehreer/SheenBidi
 
 libheif y libde265 se distribuyen como bibliotecas dinámicas sin modificar, cargadas solo por
 VisorDecode.exe: pueden sustituirse por otra versión compatible sin recompilar Visor. Su código
-fuente está en las direcciones indicadas (versiones del baseline de vcpkg en vcpkg.json).
+fuente está en las direcciones indicadas (versiones del baseline de vcpkg en vcpkg.json). El texto
+completo de la LGPL-3.0 está al final de este fichero.
 
-Portions of this software are copyright © 1996-2014 The FreeType Project (https://freetype.org). All rights reserved.
+==============================================================================
+ATRIBUCIONES POR LIBRERÍA
+==============================================================================
 
-El motor de SVG es un fork de lunasvg y PlutoVG: https://github.com/CivisNacho/lunasvg-visor (los autores de cada parte
-están en su THIRD_PARTY.md). Sus filtros parten de https://github.com/sammycage/lunasvg/pull/263, de Randalphwa, y
-feTurbulence, del código de referencia de la especificación:
+libjpeg-turbo
+  Copyright (C) 1991-2013 Thomas G. Lane, Guido Vollbeding (IJG)
+  Copyright (C) 2009-2026 D. R. Commander
+  Copyright (C) 2018-2023 Randy <randy408@protonmail.com>
+  Licencias: IJG, BSD-3-Clause (TurboJPEG) y zlib; ver los textos más abajo.
+  This software is based in part on the work of the Independent JPEG Group.
 
-This software includes material derived from Filter Effects Module Level 1 (https://www.w3.org/TR/filter-effects-1/) and
-Scalable Vector Graphics (SVG) 1.1 (https://www.w3.org/TR/SVG11/). Copyright © W3C® (MIT, ERCIM, Keio, Beihang).
-License: https://www.w3.org/copyright/software-license-2023/
+libspng
+  Copyright (c) 2018-2023 Randy <randy408@protonmail.com>. BSD-2-Clause.
+  Las partes SIMD derivadas de libpng van bajo la PNG Reference Library License 2.0.
 
---- lunasvg, PlutoVG ---
+zlib-ng
+  Copyright (C) 1995-2024 Jean-loup Gailly y Mark Adler (zlib) y autores de zlib-ng.
 
-MIT License
+libwebp
+  Copyright (c) 2010, Google Inc. BSD-3-Clause. Incluye la concesión de patentes
+  de WebM (ver COPYING y PATENTS de libwebp: https://chromium.googlesource.com/webm/libwebp).
 
-Copyright (c) 2020-2026 Samuel Ugochukwu <sammycageagle@gmail.com>
+giflib
+  Copyright (c) 1997 Eric S. Raymond. Copyright (c) 1997 Gershon Elber. MIT.
+
+Little CMS
+  Copyright (c) 2023 Marti Maria Saguer. MIT.
+
+libavif
+  Copyright 2019 Joe Drago. BSD-2-Clause.
+
+dav1d
+  Copyright (c) 2018-2025 VideoLAN y autores de dav1d. BSD-2-Clause.
+
+libjxl
+  Copyright (c) the JPEG XL Project Authors. BSD-3-Clause.
+
+Highway
+  Copyright de los autores de Highway (Google). Apache-2.0 o BSD-3-Clause, a elegir.
+
+Brotli
+  Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors. MIT.
+
+WIL
+  Copyright (c) Microsoft Corporation. MIT.
+
+libheif / libde265
+  Copyright de los autores de libheif y libde265 (strukturag). LGPL-3.0.
+  Código fuente: https://github.com/strukturag/libheif y https://github.com/strukturag/libde265
+
+libtiff
+  Copyright (c) 1988-1997 Sam Leffler. Copyright (c) 1991-1997 Silicon Graphics, Inc.
+  Incluye la licencia de tif_lzw.c (Regents of the University of California, 1985-1986).
+
+lunasvg-visor (fork de lunasvg)
+  Copyright (c) 2020-2025 Samuel Ugochukwu <sammycageagle@gmail.com>. MIT.
+  Copyright (c) 2026 CivisNacho (cambios de este fork). MIT.
+  Los filtros parten de https://github.com/sammycage/lunasvg/pull/263, de Randalphwa, y
+  feTurbulence, del código de referencia de la especificación:
+  Material derivado de Filter Effects Module Level 1 (https://www.w3.org/TR/filter-effects-1/) y
+  Scalable Vector Graphics (SVG) 1.1 (https://www.w3.org/TR/SVG11/). Copyright © W3C® (MIT, ERCIM,
+  Keio, Beihang). Licencia: https://www.w3.org/copyright/software-license-2023/
+  Los autores de cada parte del fork están en su THIRD_PARTY.md.
+
+PlutoVG
+  Copyright (c) 2020-2026 Samuel Ugochukwu <sammycageagle@gmail.com>. MIT.
+  Partes de FreeType: Copyright 1996-2014 The FreeType Project (https://freetype.org). Todos los derechos
+  reservados. Licencia FTL: https://freetype.org/license.html
+
+HarfBuzz
+  Copyright © 2010-2022 Google, Inc.; © 2015-2020 Ebrahim Byagowi; © 2019, 2020 Facebook, Inc.;
+  © 2012, 2015 Mozilla Foundation; © 2011 Codethink Limited; © 2008, 2010 Nokia Corporation;
+  © 2009 Keith Stribley; © 2011 Martin Hosken y SIL International; © 2007 Chris Wilson;
+  © 2005-2023 Behdad Esfahbod; © 2004-2023 Red Hat, Inc.; © 1998-2005 David Turner y Werner Lemberg;
+  © 2016 Igalia S.L.; © 2022 Matthias Clasen; © 2018, 2021 Khaled Hosny; © 2018-2023 Adobe, Inc;
+  © 2013-2015 Alexei Podtelezhnikov. Old MIT.
+
+SheenBidi
+  Copyright de los autores de SheenBidi (https://github.com/Tehreer/SheenBidi). Apache-2.0.
+
+==============================================================================
+TEXTOS DE LICENCIA
+==============================================================================
+
+--- MIT (giflib, Little CMS, Brotli, WIL, lunasvg-visor, PlutoVG) ---
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -58,7 +131,116 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- HarfBuzz ---
+--- BSD-2-Clause (libspng, libavif, dav1d) ---
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--- BSD-3-Clause (libwebp, libjxl, Highway si se elige BSD) ---
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--- Zlib (libjpeg-turbo, zlib-ng) ---
+
+(C) 1995-2024 Jean-loup Gailly and Mark Adler
+
+This software is provided 'as-is', without any express or implied
+warranty. In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.
+
+--- IJG (libjpeg-turbo): ver README.ijg de libjpeg-turbo en https://libjpeg-turbo.org ---
+
+--- PNG Reference Library License 2.0 (libspng, partes SIMD) ---
+
+PNG Reference Library License version 2
+
+Copyright (c) 1995-2019 The PNG Reference Library Authors.
+Copyright (c) 2018-2019 Cosmin Truta.
+Copyright (c) 2000-2002, 2004, 2006-2018 Glenn Randers-Pehrson.
+Copyright (c) 1996-1997 Andreas Dilger.
+Copyright (c) 1995-1996 Guy Eric Schalnat, Group 42, Inc.
+
+The software is supplied "as is", without warranty of any kind,
+express or implied, including, without limitation, the warranties
+of merchantability, fitness for a particular purpose, title, and
+non-infringement.  In no event shall the Copyright owners, or
+anyone distributing the software, be liable for any damages or
+other liability, whether in contract, tort or otherwise, arising
+from, out of, or in connection with the software, or the use or
+other dealings in the software, even if advised of the possibility
+of such damage.
+
+Permission is hereby granted to use, copy, modify, and distribute
+this software, or portions hereof, for any purpose, without fee,
+subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you
+must not claim that you wrote the original software.  If you
+use this software in a product, an acknowledgment in the product
+documentation would be appreciated, but is not required.
+
+2. Altered source versions must be plainly marked as such, and must
+not be misrepresented as being the original software.
+
+3. This Copyright notice may not be removed or altered from any
+source or altered source distribution.
+
+--- Old MIT (HarfBuzz) ---
 
 HarfBuzz is licensed under the so-called "Old MIT" license.  Details follow.
 For parts of HarfBuzz that are licensed under different licenses see individual
@@ -128,7 +310,8 @@ COPYING:
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 
---- SheenBidi ---
+
+--- Apache License 2.0 (SheenBidi; Highway si se elige Apache) ---
 
                                  Apache License
                            Version 2.0, January 2004
@@ -332,7 +515,7 @@ COPYING:
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- libtiff ---
+--- Licencia de libtiff ---
 
 # LibTIFF license
 
@@ -383,3 +566,183 @@ from this software without specific prior written permission.
 THIS SOFTWARE IS PROVIDED ``AS IS'' AND WITHOUT ANY EXPRESS OR
 IMPLIED WARRANTIES, INCLUDING, WITHOUT LIMITATION, THE IMPLIED
 WARRANTIES OF MERCHANTIBILITY AND FITNESS FOR A PARTICULAR PURPOSE.
+
+--- FreeType License (FTL), PlutoVG ---
+
+Portions of this software are copyright © 1996-2014 The FreeType Project (https://freetype.org).
+All rights reserved. Texto completo: https://freetype.org/license.html
+
+--- W3C Software License (material de las especificaciones de filtros SVG) ---
+
+https://www.w3.org/copyright/software-license-2023/
+
+==============================================================================
+GNU LESSER GENERAL PUBLIC LICENSE, versión 3 (libheif, libde265)
+==============================================================================
+
+                   GNU LESSER GENERAL PUBLIC LICENSE
+                       Version 3, 29 June 2007
+
+ Copyright (C) 2007 Free Software Foundation, Inc. <http://fsf.org/>
+ Everyone is permitted to copy and distribute verbatim copies
+ of this license document, but changing it is not allowed.
+
+
+  This version of the GNU Lesser General Public License incorporates
+the terms and conditions of version 3 of the GNU General Public
+License, supplemented by the additional permissions listed below.
+
+  0. Additional Definitions.
+
+  As used herein, "this License" refers to version 3 of the GNU Lesser
+General Public License, and the "GNU GPL" refers to version 3 of the GNU
+General Public License.
+
+  "The Library" refers to a covered work governed by this License,
+other than an Application or a Combined Work as defined below.
+
+  An "Application" is any work that makes use of an interface provided
+by the Library, but which is not otherwise based on the Library.
+Defining a subclass of a class defined by the Library is deemed a mode
+of using an interface provided by the Library.
+
+  A "Combined Work" is a work produced by combining or linking an
+Application with the Library.  The particular version of the Library
+with which the Combined Work was made is also called the "Linked
+Version".
+
+  The "Minimal Corresponding Source" for a Combined Work means the
+Corresponding Source for the Combined Work, excluding any source code
+for portions of the Combined Work that, considered in isolation, are
+based on the Application, and not on the Linked Version.
+
+  The "Corresponding Application Code" for a Combined Work means the
+object code and/or source code for the Application, including any data
+and utility programs needed for reproducing the Combined Work from the
+Application, but excluding the System Libraries of the Combined Work.
+
+  1. Exception to Section 3 of the GNU GPL.
+
+  You may convey a covered work under sections 3 and 4 of this License
+without being bound by section 3 of the GNU GPL.
+
+  2. Conveying Modified Versions.
+
+  If you modify a copy of the Library, and, in your modifications, a
+facility refers to a function or data to be supplied by an Application
+that uses the facility (other than as an argument passed when the
+facility is invoked), then you may convey a copy of the modified
+version:
+
+   a) under this License, provided that you make a good faith effort to
+   ensure that, in the event an Application does not supply the
+   function or data, the facility still operates, and performs
+   whatever part of its purpose remains meaningful, or
+
+   b) under the GNU GPL, with none of the additional permissions of
+   this License applicable to that copy.
+
+  3. Object Code Incorporating Material from Library Header Files.
+
+  The object code form of an Application may incorporate material from
+a header file that is part of the Library.  You may convey such object
+code under terms of your choice, provided that, if the incorporated
+material is not limited to numerical parameters, data structure
+layouts and accessors, or small macros, inline functions and templates
+(ten or fewer lines in length), you do both of the following:
+
+   a) Give prominent notice with each copy of the object code that the
+   Library is used in it and that the Library and its use are
+   covered by this License.
+
+   b) Accompany the object code with a copy of the GNU GPL and this license
+   document.
+
+  4. Combined Works.
+
+  You may convey a Combined Work under terms of your choice that,
+taken together, effectively do not restrict modification of the
+portions of the Library contained in the Combined Work and reverse
+engineering for debugging such modifications, if you also do each of
+the following:
+
+   a) Give prominent notice with each copy of the Combined Work that
+   the Library is used in it and that the Library and its use are
+   covered by this License.
+
+   b) Accompany the Combined Work with a copy of the GNU GPL and this license
+   document.
+
+   c) For a Combined Work that displays copyright notices during
+   execution, include the copyright notice for the Library among
+   these notices, as well as a reference directing the user to the
+   copies of the GNU GPL and this license document.
+
+   d) Do one of the following:
+
+       0) Convey the Minimal Corresponding Source under the terms of this
+       License, and the Corresponding Application Code in a form
+       suitable for, and under terms that permit, the user to
+       recombine or relink the Application with a modified version of
+       the Linked Version to produce a modified Combined Work, in the
+       manner specified by section 6 of the GNU GPL for conveying
+       Corresponding Source.
+
+       1) Use a suitable shared library mechanism for linking with the
+       Library.  A suitable mechanism is one that (a) uses at run time
+       a copy of the Library already present on the user's computer
+       system, and (b) will operate properly with a modified version
+       of the Library that is interface-compatible with the Linked
+       Version.
+
+   e) Provide Installation Information, but only if you would otherwise
+   be required to provide such information under section 6 of the
+   GNU GPL, and only to the extent that such information is
+   necessary to install and execute a modified version of the
+   Combined Work produced by recombining or relinking the
+   Application with a modified version of the Linked Version. (If
+   you use option 4d0, the Installation Information must accompany
+   the Minimal Corresponding Source and Corresponding Application
+   Code. If you use option 4d1, you must provide the Installation
+   Information in the manner specified by section 6 of the GNU GPL
+   for conveying Corresponding Source.)
+
+  5. Combined Libraries.
+
+  You may place library facilities that are a work based on the
+Library side by side in a single library together with other library
+facilities that are not Applications and are not covered by this
+License, and convey such a combined library under terms of your
+choice, if you do both of the following:
+
+   a) Accompany the combined library with a copy of the same work based
+   on the Library, uncombined with any other library facilities,
+   conveyed under the terms of this License.
+
+   b) Give prominent notice with the combined library that part of it
+   is a work based on the Library, and explaining where to find the
+   accompanying uncombined form of the same work.
+
+  6. Revised Versions of the GNU Lesser General Public License.
+
+  The Free Software Foundation may publish revised and/or new versions
+of the GNU Lesser General Public License from time to time. Such new
+versions will be similar in spirit to the present version, but may
+differ in detail to address new problems or concerns.
+
+  Each version is given a distinguishing version number. If the
+Library as you received it specifies that a certain numbered version
+of the GNU Lesser General Public License "or any later version"
+applies to it, you have the option of following the terms and
+conditions either of that published version or of any later version
+published by the Free Software Foundation. If the Library as you
+received it does not specify a version number of the GNU Lesser
+General Public License, you may choose any version of the GNU Lesser
+General Public License ever published by the Free Software Foundation.
+
+  If the Library as you received it specifies that a proxy can decide
+whether future versions of the GNU Lesser General Public License shall
+apply, that proxy's public statement of acceptance of any version is
+permanent authorization for you to choose that version for the
+Library.
+
