@@ -181,7 +181,7 @@ endif()
 
 # Instalador (packaging/make-setup.ps1): VisorSetup.exe lleva dentro Visor, sus DLL y VisorUninstall.exe, comprimidos con
 # makecab, que viene con Windows. Con el runtime estático y solo DLL del sistema: se ejecuta antes de instalar nada.
-set(VISOR_VERSION "1.1.0")
+set(VISOR_VERSION "1.1.1")
 string(REPLACE "." "," VISOR_VERSION_COMMAS "${VISOR_VERSION}")
 set(SETUP_DIR "${CMAKE_CURRENT_BINARY_DIR}/setup")
 add_executable(VisorUninstall WIN32 EXCLUDE_FROM_ALL
