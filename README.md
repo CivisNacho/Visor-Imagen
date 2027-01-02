@@ -88,17 +88,12 @@ que SmartScreen avisa si se descarga de Internet. El código está en `src/setup
 
 ### Actualizaciones
 
-El código está en `src/update`. Como mucho una vez cada 30 días, con la imagen ya en pantalla, la copia instalada descarga
-`VisorUpdate-<arquitectura>.txt` de la última release: versión, tamaño y SHA-256 del instalador, con una firma ECDSA P-256
-que se comprueba con la clave pública compilada en Visor. No envía ningún dato (GitHub ve la dirección IP, como en
-cualquier descarga). Al pulsar «Actualizar» baja el instalador, lo comprueba y lo ejecuta con `/update`, que cierra Visor,
-cambia la copia, conserva la configuración y vuelve a abrir la imagen. El paquete MSIX y las compilaciones sueltas no buscan
-actualizaciones.
+La copia instalada consulta una vez al mes la última release y ofrece la versión nueva, que llega firmada. Para publicar
+una: sube `VISOR_VERSION`, ejecuta `packaging\make-setup.ps1` y adjunta a la release `v<versión>` los dos archivos que
+genera, el instalador y `VisorUpdate-x64.txt`.
 
-- **Una sola vez:** `packaging\make-update-key.ps1` crea la clave. La privada queda en `%USERPROFILE%\.visor` (guarda una
-  copia: sin ella no se pueden publicar más actualizaciones) y la pública, en `packaging\update-key.pub`, va al repositorio.
-- **En cada versión:** sube `VISOR_VERSION`, ejecuta `packaging\make-setup.ps1` y adjunta a la release `v<versión>` los dos
-  archivos que genera, el instalador y `VisorUpdate-x64.txt`.
+Todo lo demás (la clave de firma, cómo funciona, seguridad y pruebas) está en
+[docs/ACTUALIZACIONES.md](docs/ACTUALIZACIONES.md).
 
 ## Formatos
 
