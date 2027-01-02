@@ -186,7 +186,7 @@ endif()
 # Instalador (packaging/make-setup.ps1): VisorSetup.exe lleva dentro Visor, sus DLL y VisorUninstall.exe, comprimidos con
 # makecab, que viene con Windows. Con el runtime estático y solo DLL del sistema: se ejecuta antes de instalar nada.
 if(NOT VISOR_VERSION)  # con -D, en las pruebas de la actualización
-  set(VISOR_VERSION "1.1.1")
+  set(VISOR_VERSION "1.2.0")
 endif()
 string(REPLACE "." "," VISOR_VERSION_COMMAS "${VISOR_VERSION}")
 
