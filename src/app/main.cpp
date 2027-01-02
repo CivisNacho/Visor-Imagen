@@ -63,6 +63,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         OpenDefaultAppsSettings();
         return 0;
     }
+    if (args.size() == 1 && args[0] == L"--update-registration")  // lo llama el instalador al actualizar
+        return IsPackaged() || UpdateFileAssociations() ? 0 : 1;
     if (args.size() == 1 && args[0] == L"--unregister") {
         if (!IsPackaged()) {
             UnregisterFileAssociations();

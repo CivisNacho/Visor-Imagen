@@ -30,6 +30,7 @@ constexpr UINT WM_APP_DECODED = WM_APP + 1;
 constexpr UINT WM_APP_FOLDER_CHANGED = WM_APP + 2;
 constexpr UINT WM_APP_NEXT_FRAME = WM_APP + 3;
 constexpr UINT WM_APP_LEAVE_BACKGROUND = WM_APP + 4;  // WM_APP + 5: App::kResidentExitMessage
+constexpr UINT WM_APP_UPDATE = WM_APP + 6;
 constexpr UINT_PTR kBenchTimer = 1;
 constexpr UINT_PTR kBurstTimer = 4;
 
@@ -233,6 +234,17 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
         } else if (args[i] == L"--toast" && i + 1 < args.size()) {
             showUi_ = true;
             dumpToast_ = args[++i];  // --dump con un aviso emergente
+        } else if (args[i] == L"--window-size" && i + 2 < args.size()) {
+            dumpSize_ = {std::wcstol(args[i + 1].c_str(), nullptr, 10), std::wcstol(args[i + 2].c_str(), nullptr, 10)};  // --dump, en píxeles
+            i += 2;
+        } else if (args[i] == L"--show-update" && i + 1 < args.size()) {
+            // --dump con la barra de actualización: available, downloading o failed (sin conectarse a nada).
+            const std::wstring& phase = args[++i];
+            showUi_ = canUpdate_ = autoUpdate_ = true;
+            update_ = {phase == L"downloading" ? Updater::Phase::Downloading
+                       : phase == L"failed"    ? Updater::Phase::Failed
+                                               : Updater::Phase::Available,
+                       L"9.9.9", 45, false};
         } else if (args[i] == L"--hdr") {
             // Pruebas sin pantalla HDR: salida scRGB con blanco SDR de 200 nits y pico de 600.
             forcedDisplay_ = DisplayInfo{};
@@ -274,8 +286,13 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
     // botón en la barra de tareas, para no interrumpir a quien esté usando el equipo.
     if (bench_) {
         SetWindowLongPtrW(window_.hwnd(), GWL_EXSTYLE, GetWindowLongPtrW(window_.hwnd(), GWL_EXSTYLE) | WS_EX_TOOLWINDOW);
-        SetWindowPos(window_.hwnd(), nullptr, -20000, -20000, 0, 0,
-                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        SetWindowPos(window_.hwnd(), nullptr, -20000, -20000, dumpSize_.cx, dumpSize_.cy,
+                     (dumpSize_.cx ? 0 : SWP_NOSIZE) | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    updater_.attach(window_.hwnd(), WM_APP_UPDATE);
+    if (!bench_) {
+        canUpdate_ = Updater::Supported();
+        autoUpdate_ = canUpdate_ && Updater::Automatic();
     }
     overlay_.setDpi(GetDpiForWindow(window_.hwnd()));
     overlay_.setPinned(showUi_);
@@ -337,6 +354,11 @@ int App::run(HINSTANCE instance, int showCommand, std::span<const std::wstring> 
         // Justo antes de dormir, si no queda nada que hacer, se libera la memoria pendiente (releaseMemory).
         if (!busy && releasePending_ && !PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE))
             releaseMemory();
+        // Con la imagen ya en pantalla y nada pendiente: nunca compite con abrirla.
+        if (!busy && !updateAsked_ && !background_ && !bench_ && !overlayModel_.loading) {
+            updateAsked_ = true;
+            updater_.checkIfDue();
+        }
         if (busy ? !PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE) : !GetMessageW(&msg, nullptr, 0, 0)) {
             if (!busy)
                 break;
@@ -527,6 +549,9 @@ void App::enterBackground() {
     infoPath_.clear();
     info_ = {};
     overlay_.reset();
+    updater_.cancel();
+    update_ = {};
+    updateAsked_ = false;
     windowAnim_.active = false;
     direction_ = 1;
     pendingSteps_ = 0;
@@ -1380,6 +1405,29 @@ void App::prepareOverlay(double now) {
             buildInfo();
     }
     m.info = overlay_.infoVisible() ? &info_ : nullptr;
+
+    using Phase = Updater::Phase;
+    m.canUpdate = canUpdate_;
+    m.autoUpdate = autoUpdate_;
+    m.notice.clear();
+    m.noticeButton.clear();
+    m.noticeProgress = update_.phase == Phase::Downloading ? float(update_.percent) / 100 : -1;
+    m.noticeError = update_.phase == Phase::Failed;
+    if (update_.phase == Phase::Available) {
+        m.notice = i18n::Format(i18n::S::UpdateAvailable, update_.version);
+        m.noticeButton = i18n::Text(i18n::S::UpdateInstall);
+        m.noticeDismiss = i18n::Text(i18n::S::UpdateSkip);
+    } else if (update_.phase == Phase::Downloading) {
+        m.notice = i18n::Format(i18n::S::UpdateDownloading, update_.version, update_.percent);
+        m.noticeDismiss = i18n::Text(i18n::S::SetupCancel);
+    } else if (update_.phase == Phase::Ready || update_.phase == Phase::Installing) {
+        m.notice = i18n::Text(i18n::S::SetupInstalling);
+        m.noticeDismiss = i18n::Text(i18n::S::SetupClose);
+    } else if (update_.phase == Phase::Failed) {
+        m.notice = i18n::Text(i18n::S::UpdateFailed);
+        m.noticeButton = i18n::Text(i18n::S::UpdateOpenPage);
+        m.noticeDismiss = i18n::Text(i18n::S::SetupClose);
+    }
     overlayAnimating_ = overlay_.update(m, now);
 }
 
@@ -1459,10 +1507,54 @@ void App::performAction(const Overlay::Hit& hit) {
     case UiAction::Info: toggleInfo(); break;
     case UiAction::Fullscreen: window_.toggleFullscreen(); invalidate(); break;
     case UiAction::Open: openDialog(); break;
+    case UiAction::Update:
+        if (update_.phase == Updater::Phase::Failed) {  // la página de la última release, para hacerlo a mano
+            ShellExecuteW(window_.hwnd(), L"open", Updater::DownloadPage(), nullptr, nullptr, SW_SHOWNORMAL);
+            updater_.cancel();
+        } else {
+            updater_.download();
+        }
+        onUpdateChanged();
+        break;
+    case UiAction::DismissUpdate:
+        update_.phase == Updater::Phase::Available ? updater_.skip() : updater_.cancel();
+        onUpdateChanged();
+        break;
+    case UiAction::AutoUpdate:
+        autoUpdate_ = !autoUpdate_;
+        Updater::SetAutomatic(autoUpdate_);
+        invalidate();
+        break;
+    case UiAction::CheckUpdate:
+        updater_.checkNow();
+        onUpdateChanged();
+        break;
     case UiAction::ZoomSlider:
     case UiAction::Count:
     case UiAction::None: break;
     }
+}
+
+// Nuevo estado de la actualización. La consulta automática solo se nota si encuentra algo.
+void App::onUpdateChanged() {
+    using Phase = Updater::Phase;
+    const Phase before = update_.phase;
+    update_ = updater_.status();
+    if (update_.phase == Phase::Ready) {
+        updater_.install(currentPath_);
+        update_ = updater_.status();
+    }
+    if (update_.manual && update_.phase != before) {
+        if (update_.phase == Phase::Checking)
+            overlay_.showToast(i18n::Text(i18n::S::UpdateChecking), Now());
+        else if (update_.phase == Phase::UpToDate)
+            overlay_.showToast(i18n::Text(i18n::S::UpdateNone), Now());
+        else if (update_.phase == Phase::CheckFailed)
+            overlay_.showToast(i18n::Text(i18n::S::UpdateCheckFailed), Now());
+        else if (update_.phase == Phase::Available && overlay_.helpVisible())
+            overlay_.toggleHelp();  // tapa la barra que lo anuncia
+    }
+    invalidate();
 }
 
 // Arrastre del control de zoom: la posición del ratón fija el zoom (con imán en el 100 %).
@@ -2252,6 +2344,10 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_APP_FOLDER_CHANGED:
         onFolderChanged();
+        return 0;
+
+    case WM_APP_UPDATE:
+        onUpdateChanged();
         return 0;
 
     case WM_APP_NEXT_FRAME:

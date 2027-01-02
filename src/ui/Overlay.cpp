@@ -183,6 +183,16 @@ bool Overlay::onMouseLeave() {
 
 Overlay::Hit Overlay::hitTest(D2D1_POINT_2F p) const {
     const auto inside = [&](const D2D1_RECT_F& r) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; };
+    if (helpVisible_) {
+        if (inside(autoRect_))
+            return {UiAction::AutoUpdate};
+        if (inside(checkRect_))
+            return {UiAction::CheckUpdate};
+    } else if (inside(updateRect_)) {
+        return {UiAction::Update};
+    } else if (inside(dismissRect_)) {
+        return {UiAction::DismissUpdate};
+    }
     // Las barras de la ventana están siempre; en pantalla completa, solo con la interfaz visible.
     if (titleBar_ || chromeAlpha_ >= 0.5f) {
         for (size_t i = 0; i < Buttons().size(); ++i) {
@@ -231,7 +241,8 @@ void Overlay::reset() {
     onMouseLeave();
     onRelease();
     infoVisible_ = helpVisible_ = moving_ = false;
-    chromeAlpha_ = infoSlide_ = helpAlpha_ = infoScroll_ = infoScrollTarget_ = tipAlpha_ = 0;
+    updateRect_ = dismissRect_ = autoRect_ = checkRect_ = {};
+    noticeAlpha_ = chromeAlpha_ = infoSlide_ = helpAlpha_ = infoScroll_ = infoScrollTarget_ = tipAlpha_ = 0;
     navAlpha_[0] = navAlpha_[1] = 0;
     std::ranges::fill(hover_, 0.0f);
     std::ranges::fill(press_, 0.0f);
@@ -256,6 +267,11 @@ bool Overlay::update(const OverlayModel& model, double now) {
     approach(chromeAlpha_, hold || now - lastMove_ < kIdleHide ? 1.0f : 0.0f, kFadeSpeed);
     approach(infoSlide_, infoVisible_ && model.hasImage ? 1.0f : 0.0f, kSlideSpeed);
     approach(helpAlpha_, helpVisible_ ? 1.0f : 0.0f, kHelpSpeed);
+    // En pantalla completa no se interrumpe: la barra de actualización espera a la ventana normal.
+    if (model.notice.empty() || !titleBar_)
+        noticeAlpha_ = 0;
+    else
+        approach(noticeAlpha_, helpVisible_ ? 0.0f : 1.0f, kSlideSpeed);  // tampoco se trasluce tras la ayuda
 
     // Desplazamiento del panel: dentro de lo que sobra de su contenido, con suavizado.
     infoScrollTarget_ = std::clamp(infoScrollTarget_, 0.0f, std::max(0.0f, infoExtent_ - (height_ - contentTop())));
@@ -290,7 +306,7 @@ bool Overlay::update(const OverlayModel& model, double now) {
     // Etiqueta: tras una pausa sobre el botón; ya visible, pasa al botón vecino sin esperar.
     UiAction tip = UiAction::None;
     if (pressed_ == UiAction::None && (hot == UiAction::Fullscreen || hot == UiAction::RotateRight ||
-                                       hot == UiAction::FitToggle || hot == UiAction::Info))
+                                       hot == UiAction::FitToggle || hot == UiAction::Info || hot == UiAction::DismissUpdate))
         tip = hot;
     if (tip != tipHover_) {
         tipHover_ = tip;
@@ -389,6 +405,9 @@ void Overlay::ensureResources(ID2D1DeviceContext* dc, IDWriteFactory* dwrite) co
     make(hintFormat_, textFont, DWRITE_FONT_WEIGHT_NORMAL, 15.0f, true, true);
     make(iconFormat_, iconFont, DWRITE_FONT_WEIGHT_NORMAL, 18.0f, false, true);
     make(rowIconFormat_, iconFont, DWRITE_FONT_WEIGHT_NORMAL, 16.0f, false, true);
+    make(tickFormat_, iconFont, DWRITE_FONT_WEIGHT_NORMAL, 12.0f, false, true);
+    make(controlFormat_, textFont, DWRITE_FONT_WEIGHT_NORMAL, 14.0f, false);
+    make(strongFormat_, textFont, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0f, false);
     make(bigIconFormat_, iconFont, DWRITE_FONT_WEIGHT_NORMAL, 44.0f, false, true);
 }
 
@@ -712,7 +731,7 @@ std::vector<Piece> SplitKeys(std::wstring_view s) {
 }  // namespace
 
 // Atajos de teclado: tarjeta centrada sobre un velo, con cada tecla dibujada como una tecla.
-void Overlay::drawHelp(ID2D1DeviceContext* dc) const {
+void Overlay::drawHelp(ID2D1DeviceContext* dc, const OverlayModel& model) const {
     using S = i18n::S;
     static const std::pair<S, S> rows[] = {
         {S::KeyNext, S::HelpNext},         {S::KeyPrev, S::HelpPrev},         {S::KeyHomeEnd, S::HelpHomeEnd},
@@ -728,7 +747,7 @@ void Overlay::drawHelp(ID2D1DeviceContext* dc) const {
     fill(dc, D2D1::RectF(0, 0, width_, height_), 0, 0x000000, theme_.veil * v);
 
     const float rowH = px(30), pad = px(24);
-    const float cardW = px(480), cardH = px(62) + rowH * float(std::size(rows)) + px(14);
+    const float cardW = px(480), cardH = px(62) + rowH * float(std::size(rows)) + px(14) + (model.canUpdate ? px(42) : 0);
     // Si no cabe en la ventana se reduce entera; al aparecer crece un poco desde el centro.
     const float fit = std::min({1.0f, (width_ - px(24)) / cardW, (height_ - px(24)) / cardH});
     const float zoom = std::max(0.1f, fit) * (0.95f + 0.05f * e);
@@ -736,6 +755,9 @@ void Overlay::drawHelp(ID2D1DeviceContext* dc) const {
     const D2D1_RECT_F card = D2D1::RectF((width_ - cardW) / 2, (height_ - cardH) / 2, (width_ + cardW) / 2, (height_ + cardH) / 2);
     surface(dc, card, px(10), v, 0.45f);
     line(dc, i18n::Text(S::HelpTitle), headFormat_.get(), card.left + pad, card.top + px(12), card.top + px(56), theme_.text, 0.96f * v);
+    const std::wstring_view version = L"Visor " VISOR_VERSION;
+    line(dc, version, smallFormat_.get(), card.right - pad - lineWidth(version, smallFormat_.get(), px(44)), card.top + px(12),
+         card.top + px(56), theme_.text, 0.55f * v);
 
     const float chipH = px(22), gap = px(6);
     float y = card.top + px(62);
@@ -767,7 +789,125 @@ void Overlay::drawHelp(ID2D1DeviceContext* dc) const {
             x += w + gap;
         }
     }
+
+    // Pie: casilla de la consulta mensual y buscar ahora.
+    autoRect_ = checkRect_ = {};
+    if (model.canUpdate) {
+        // De la tarjeta, que puede estar reducida, a la ventana.
+        const auto onScreen = [&](const D2D1_RECT_F& r) {
+            const float cx = width_ / 2, cy = height_ / 2;
+            return D2D1::RectF(cx + (r.left - cx) * zoom, cy + (r.top - cy) * zoom, cx + (r.right - cx) * zoom, cy + (r.bottom - cy) * zoom);
+        };
+        fill(dc, D2D1::RectF(card.left + pad, y, card.right - pad, y + 1), 0, theme_.text, 0.12f * v);
+        // CheckBox: caja de 20, marca de 12, texto de 14 a 8 de distancia.
+        const float top = y + px(9), bottom = top + px(32), box = px(20), boxTop = (top + bottom - box) / 2;
+        const D2D1_RECT_F tick = D2D1::RectF(card.left + pad, boxTop, card.left + pad + box, boxTop + box);
+        const float hot = hover(UiAction::AutoUpdate), down = press(UiAction::AutoUpdate);
+        if (model.autoUpdate) {
+            fill(dc, tick, px(4), theme_.accent, (1 - 0.1f * hot - 0.1f * down) * v);
+            text(dc, L"\uE73E", tickFormat_.get(), tick, theme_.onAccent, (1 - 0.4f * down) * v);
+        } else {
+            const bool light = theme_.text == 0;
+            fill(dc, tick, px(4), 0x000000, (light ? 0.024f : 0.10f) * v);
+            fill(dc, tick, px(4), theme_.text, 0.045f * hot * v);
+            stroke(dc, tick, px(4), theme_.text, (light ? 0.447f : 0.545f) * v);
+        }
+        const wchar_t* label = i18n::Text(S::UpdateAutomatic);
+        const float labelLeft = tick.right + px(8);
+        const float labelW = line(dc, label, controlFormat_.get(), labelLeft, top, bottom, theme_.text, textPrimary() * v);
+        autoRect_ = onScreen(D2D1::RectF(tick.left, top, labelLeft + labelW, bottom));
+
+        // HyperlinkButton: su texto queda alineado con las teclas; el relleno sobresale.
+        const wchar_t* now = i18n::Text(S::UpdateCheckNow);
+        const D2D1_RECT_F check = D2D1::RectF(card.right - pad - lineWidth(now, controlFormat_.get(), px(32)) - px(11), top,
+                                              card.right - pad + px(11), bottom);
+        subtleFill(dc, check, UiAction::CheckUpdate, v);
+        line(dc, now, controlFormat_.get(), check.left + px(11), top, bottom, theme_.accent, (1 - 0.2f * press(UiAction::CheckUpdate)) * v);
+        checkRect_ = onScreen(check);
+    }
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
+}
+
+// Estilo de WinUI 3 (microsoft-ui-xaml, *_themeresources.xaml): TextFillColorPrimary.
+float Overlay::textPrimary() const {
+    return theme_.text == 0 ? 0.894f : 1.0f;
+}
+
+// SubtleFillColorSecondary al pasar el ratón, Tertiary al pulsar: botones sin fondo.
+void Overlay::subtleFill(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, UiAction action, float alpha) const {
+    const bool light = theme_.text == 0;
+    const float over = light ? 0.035f : 0.059f, pressed = light ? 0.024f : 0.039f;
+    const float value = hover(action) * (over + (pressed - over) * press(action));
+    if (value > 0.001f)
+        fill(dc, rect, px(4), theme_.text, value * alpha);
+}
+
+// Hay una versión nueva. Es una InfoBar de WinUI 3 (icono, título, botón de énfasis y aspa) sobre la superficie flotante
+// de TeachingTip. Como ella, si no cabe en una línea pasa el botón debajo. Se queda hasta que se elige algo.
+void Overlay::drawNotice(ID2D1DeviceContext* dc, const OverlayModel& model) const {
+    updateRect_ = dismissRect_ = {};
+    noticeHeight_ = 0;
+    if (noticeAlpha_ <= 0.01f)
+        return;
+    const bool light = theme_.text == 0, progress = model.noticeProgress >= 0;
+    const float v = noticeAlpha_, row = px(48), control = px(32), closeSize = px(38);
+    const float textLeft = px(16 + 16 + 14), textRight = px(16) + closeSize + px(5);  // icono a la izquierda; aspa a la derecha
+    const float buttonW = model.noticeButton.empty() ? 0 : lineWidth(model.noticeButton, controlFormat_.get(), control) + px(22);
+    const float room = contentWidth() - px(16);
+    float textW = lineWidth(model.notice, strongFormat_.get(), row) + px(1);
+    if (progress)
+        textW = std::max(textW, px(240));  // que no cambie de ancho con cada cifra
+    const float inlineW = textLeft + textW + (buttonW > 0 ? px(16) + buttonW : 0) + textRight;
+    const bool stacked = buttonW > 0 && inlineW > room;
+    const float w = std::min(room, stacked ? std::max(textLeft + textW + textRight, textLeft + buttonW + px(16)) : inlineW);
+    const float h = stacked ? px(14 + 20 + 12 + 18) + control : row;
+    textW = std::max(0.0f, std::min(textW, w - textLeft - textRight - (buttonW > 0 && !stacked ? px(16) + buttonW : 0)));
+    noticeHeight_ = h;
+
+    const float left = std::round((contentWidth() - w) / 2);
+    const float bottom = height_ - contentBottom() - px(16) + (1 - EaseOut(v)) * px(16), top = std::round(bottom - h);
+    const D2D1_RECT_F card = D2D1::RectF(left, top, left + w, top + h);
+    shadow(dc, card, px(8), 0.28f * v);
+    fill(dc, card, px(8), light ? 0xF9F9F9 : 0x282828, v);  // SolidBackgroundFillColorTertiary
+    stroke(dc, card, px(8), 0x757575, 0.4f * v);            // SurfaceStrokeColorDefault
+
+    // Icono de dos capas: el círculo del color de la gravedad y el símbolo encima.
+    const D2D1_RECT_F icon = D2D1::RectF(left + px(12), top, left + px(36), top + row);
+    const UINT32 severity = !model.noticeError ? theme_.accent : light ? 0xC42B1C : 0xFF99A4;
+    text(dc, L"\uF136", rowIconFormat_.get(), icon, severity, v);
+    text(dc, model.noticeError ? L"\uF13D" : L"\uF13F", rowIconFormat_.get(), icon, light ? 0xFFFFFF : 0x000000, v);
+
+    const float textX = left + textLeft;
+    text(dc, model.notice, strongFormat_.get(), D2D1::RectF(textX, top, textX + textW, top + (progress ? px(40) : row)), theme_.text,
+         textPrimary() * v);
+    if (progress) {  // ProgressBar: pista de 1 y avance de 3
+        const float cy = std::round(top + px(37));
+        fill(dc, D2D1::RectF(textX, cy - px(0.5f), textX + textW, cy + px(0.5f)), px(0.5f), theme_.text, (light ? 0.447f : 0.545f) * v);
+        fill(dc, D2D1::RectF(textX, cy - px(1.5f), textX + textW * std::min(1.0f, model.noticeProgress), cy + px(1.5f)), px(1.5f),
+             theme_.accent, v);
+    }
+
+    dismissRect_ = D2D1::RectF(card.right - px(5) - closeSize, top + px(5), card.right - px(5), top + px(5) + closeSize);
+    subtleFill(dc, dismissRect_, UiAction::DismissUpdate, v);
+    text(dc, L"\uE711", rowIconFormat_.get(), dismissRect_, theme_.text, textPrimary() * (1 - 0.3f * press(UiAction::DismissUpdate)) * v);
+
+    if (buttonW > 0) {  // AccentButtonStyle
+        const float x = stacked ? textX : textX + textW + px(16), y = top + (stacked ? px(14 + 20 + 12) : px(8));
+        updateRect_ = D2D1::RectF(x, y, x + buttonW, y + control);
+        const float hot = hover(UiAction::Update), down = press(UiAction::Update);
+        fill(dc, updateRect_, px(4), theme_.accent, (1 - 0.1f * hot - 0.1f * down) * v);
+        if (down < 0.99f) {  // AccentControlElevationBorder: claro, con el canto inferior oscuro; pulsado, sin borde
+            stroke(dc, updateRect_, px(4), 0xFFFFFF, 0.08f * (1 - down) * v);
+            dc->PushAxisAlignedClip(D2D1::RectF(x, updateRect_.bottom - px(1.5f), updateRect_.right, updateRect_.bottom),
+                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            stroke(dc, updateRect_, px(4), 0x000000, (light ? 0.4f : 0.137f) * (1 - down) * v);
+            dc->PopAxisAlignedClip();
+        }
+        line(dc, model.noticeButton, controlFormat_.get(), x + px(11), y, y + control - px(1), theme_.onAccent,
+             (1 - (light ? 0.3f : 0.5f) * down) * v);
+    }
+    if (tipAlpha_ > 0.01f && tipAction_ == UiAction::DismissUpdate)
+        tooltip(dc, model.noticeDismiss, dismissRect_, true, tipAlpha_ * v);
 }
 
 void Overlay::draw(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const OverlayModel& model, double now) const {
@@ -914,8 +1054,9 @@ void Overlay::draw(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Overlay
         }
     }
 
+    drawNotice(dc, model);
     if (helpAlpha_ > 0.01f)
-        drawHelp(dc);
+        drawHelp(dc, model);
 
     // Aviso emergente (p. ej. «enviado a la papelera»): sube desde abajo y se desvanece al retirarse.
     if (toastUntil_ >= 0) {
@@ -924,7 +1065,7 @@ void Overlay::draw(ID2D1DeviceContext* dc, IDWriteFactory* dwrite, const Overlay
         const float alpha = std::min(1.0f, in * 1.5f) * out;
         const float h = px(38), room = std::max(px(80), contentWidth() - px(32));
         const float w = std::min(room, lineWidth(toast_, bodyFormat_.get(), h) + px(40));
-        const float cx = contentWidth() / 2, bottom = height_ - contentBottom() - px(20) + (1 - in) * px(16);
+        const float cx = contentWidth() / 2, bottom = height_ - contentBottom() - px(20) + (1 - in) * px(16) - (noticeHeight_ > 0 ? noticeAlpha_ * (noticeHeight_ + px(8)) : 0);
         const D2D1_RECT_F pill = D2D1::RectF(cx - w / 2, bottom - h, cx + w / 2, bottom);
         surface(dc, pill, h / 2, alpha, 0.30f);
         text(dc, toast_, bodyFormat_.get(), D2D1::RectF(pill.left + px(20), pill.top, pill.right - px(18), pill.bottom), theme_.text,

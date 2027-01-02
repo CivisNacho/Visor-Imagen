@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-enum class UiAction { None, Previous, Next, RotateRight, FitToggle, Info, Fullscreen, ZoomSlider, Open, Count };
+enum class UiAction { None, Previous, Next, RotateRight, FitToggle, Info, Fullscreen, ZoomSlider, Open, Update, DismissUpdate, AutoUpdate, CheckUpdate, Count };
 
 // Panel de información: cabecera con el nombre, tarjeta del archivo y tarjeta de la cámara (si hay EXIF).
 struct InfoRow {
@@ -52,6 +52,12 @@ struct OverlayModel {
     bool fullscreen = false;
     float zoomT = 0, zoom100T = -1;  // control de zoom: posición actual y marca del 100 % (0…1; <0 = sin marca)
     bool canNavigate[2] = {false, false};  // [0] hay imagen anterior, [1] hay siguiente: botones laterales
+    std::wstring notice;              // barra de actualización, sobre la imagen; vacío: sin ella
+    std::wstring noticeButton;        // su botón; vacío: solo el aspa
+    float noticeProgress = -1;        // barra de progreso (0…1); <0: sin ella
+    bool noticeError = false;         // icono de error en vez de información
+    const wchar_t* noticeDismiss = L"";  // etiqueta del aspa
+    bool canUpdate = false, autoUpdate = false;  // pie de la ayuda: casilla de la consulta mensual y «Buscar ahora»
     const InfoModel* info = nullptr;  // panel de información (solo si está abierto)
 };
 
@@ -169,7 +175,10 @@ private:
     void tooltip(ID2D1DeviceContext* dc, const wchar_t* label, const D2D1_RECT_F& anchor, bool above, float alpha) const;
     void drawInfo(ID2D1DeviceContext* dc, const InfoModel& info) const;
     void drawEmpty(ID2D1DeviceContext* dc) const;
-    void drawHelp(ID2D1DeviceContext* dc) const;
+    void drawHelp(ID2D1DeviceContext* dc, const OverlayModel& model) const;
+    float textPrimary() const;
+    void subtleFill(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, UiAction action, float alpha) const;
+    void drawNotice(ID2D1DeviceContext* dc, const OverlayModel& model) const;
 
     static const std::vector<Button>& Buttons();
 
@@ -201,6 +210,10 @@ private:
     double loadingSince_ = -1;
     std::wstring toast_;
     double toastStart_ = -1, toastUntil_ = -1;
+    float noticeAlpha_ = 0;
+    mutable float noticeHeight_ = 0;  // se mide al dibujar
+    // Controles de la barra de actualización y del pie de la ayuda (se colocan al dibujar; vacíos si no están).
+    mutable D2D1_RECT_F updateRect_{}, dismissRect_{}, autoRect_{}, checkRect_{};
     mutable D2D1_RECT_F openRect_{};  // botón «Abrir» del estado vacío (se coloca al dibujar)
 
     // Recursos de dibujo, creados al primer uso (dependientes del dispositivo los pinceles).
@@ -209,7 +222,7 @@ private:
     mutable wil::com_ptr<ID2D1StrokeStyle> dashes_;
     mutable wil::com_ptr<IDWriteFactory> dwrite_;
     mutable wil::com_ptr<IDWriteTextFormat> titleFormat_, headFormat_, iconFormat_, smallFormat_, captionFormat_, valueFormat_,
-        cameraFormat_, rowIconFormat_, bigIconFormat_, hintFormat_, bodyFormat_, buttonFormat_;
+        cameraFormat_, rowIconFormat_, tickFormat_, controlFormat_, strongFormat_, bigIconFormat_, hintFormat_, bodyFormat_, buttonFormat_;
     mutable UINT formatsDpi_ = 0;
     mutable std::vector<TextEntry> texts_;
     mutable uint32_t frame_ = 0;

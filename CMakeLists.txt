@@ -86,6 +86,7 @@ add_executable(Visor WIN32
   src/render/TilePyramid.cpp
   src/view/ViewState.cpp
   src/ui/Overlay.cpp
+  src/update/Updater.cpp
   src/pipeline/MappedFile.cpp
   src/pipeline/DecodeScheduler.cpp
   src/pipeline/ImageCache.cpp
@@ -138,7 +139,10 @@ target_link_libraries(Visor PRIVATE
   avif
   libjxl
   d3d11 dxgi d2d1 dwrite dcomp dwmapi shlwapi windowscodecs propsys
+  winhttp bcrypt delayimp
 )
+# Solo se carga al buscar actualizaciones.
+target_link_options(Visor PRIVATE /DELAYLOAD:winhttp.dll)
 
 # Proceso aislado: decodificadores de mayor riesgo (parser PSD propio, libheif/libde265 en DLL, lunasvg).
 # Visor.exe nunca carga estas librerías.
@@ -181,8 +185,26 @@ endif()
 
 # Instalador (packaging/make-setup.ps1): VisorSetup.exe lleva dentro Visor, sus DLL y VisorUninstall.exe, comprimidos con
 # makecab, que viene con Windows. Con el runtime estático y solo DLL del sistema: se ejecuta antes de instalar nada.
-set(VISOR_VERSION "1.1.1")
+if(NOT VISOR_VERSION)  # con -D, en las pruebas de la actualización
+  set(VISOR_VERSION "1.1.1")
+endif()
 string(REPLACE "." "," VISOR_VERSION_COMMAS "${VISOR_VERSION}")
+
+# Actualizaciones (src/update). La clave pública la crea packaging/make-update-key.ps1; sin ella, Visor se compila igual
+# pero no busca actualizaciones. Los otros dos valores solo cambian en las pruebas: otra carpeta, otro registro, otro servidor.
+set(VISOR_NAME "Visor" CACHE STRING "Nombre de la instalación")
+set(VISOR_UPDATE_URL "https://github.com/CivisNacho/Visor-Imagen/releases" CACHE STRING "Releases")
+set(VISOR_UPDATE_KEY_FILE "${CMAKE_CURRENT_SOURCE_DIR}/packaging/update-key.pub" CACHE FILEPATH "Clave pública")
+set(VISOR_UPDATE_KEY "")
+if(EXISTS "${VISOR_UPDATE_KEY_FILE}")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${VISOR_UPDATE_KEY_FILE}")
+  file(STRINGS "${VISOR_UPDATE_KEY_FILE}" VISOR_UPDATE_KEY REGEX "^[0-9a-f]+$" LIMIT_COUNT 1)
+endif()
+# Solo para los archivos que los usan: cambiar de versión no recompila todo Visor.
+set_source_files_properties(src/ui/Overlay.cpp PROPERTIES COMPILE_DEFINITIONS "VISOR_VERSION=\"${VISOR_VERSION}\"")
+set_source_files_properties(src/app/Registration.cpp PROPERTIES COMPILE_DEFINITIONS "VISOR_NAME=\"${VISOR_NAME}\"")
+set_source_files_properties(src/update/Updater.cpp PROPERTIES COMPILE_DEFINITIONS
+  "VISOR_VERSION=\"${VISOR_VERSION}\";VISOR_NAME=\"${VISOR_NAME}\";VISOR_UPDATE_URL=\"${VISOR_UPDATE_URL}\";VISOR_UPDATE_KEY=\"${VISOR_UPDATE_KEY}\"")
 set(SETUP_DIR "${CMAKE_CURRENT_BINARY_DIR}/setup")
 add_executable(VisorUninstall WIN32 EXCLUDE_FROM_ALL
   src/setup/Setup.cpp src/setup/Setup.rc src/setup/Setup.manifest src/i18n/Strings.cpp)
@@ -191,7 +213,7 @@ add_executable(VisorSetup WIN32 EXCLUDE_FROM_ALL
   src/setup/Payload.rc "${SETUP_DIR}/payload.cab")
 foreach(_target IN ITEMS VisorUninstall VisorSetup)
   visor_defaults(${_target})
-  target_compile_definitions(${_target} PRIVATE VISOR_VERSION="${VISOR_VERSION}" VISOR_VERSION_COMMAS=${VISOR_VERSION_COMMAS})
+  target_compile_definitions(${_target} PRIVATE VISOR_NAME="${VISOR_NAME}" VISOR_VERSION="${VISOR_VERSION}" VISOR_VERSION_COMMAS=${VISOR_VERSION_COMMAS})
   target_link_libraries(${_target} PRIVATE WIL::WIL comctl32 setupapi shell32 ole32 advapi32)
   target_link_options(${_target} PRIVATE /DEPENDENTLOADFLAG:0x800)
   set_property(TARGET ${_target} PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

@@ -47,6 +47,19 @@ VISOR_TEXT(StartupFailed, L"No se pudo cambiar el inicio de Visor con Windows.",
 VISOR_TEXT(RegisterFailed, L"No se pudieron registrar los formatos de imagen.", L"Could not register the image formats.", L"Impossible d'enregistrer les formats d'image.", L"Die Bildformate konnten nicht registriert werden.", L"Impossibile registrare i formati di immagine.", L"Não foi possível registrar os formatos de imagem.", L"無法註冊圖片格式。", L"无法注册图片格式。", L"画像形式を登録できませんでした。", L"छवि प्रारूप पंजीकृत नहीं किए जा सके।")
 VISOR_TEXT(FatalTitle, L"Visor: error fatal", L"Visor: fatal error", L"Visor : erreur fatale", L"Visor: schwerer Fehler", L"Visor: errore irreversibile", L"Visor: erro fatal", L"Visor：嚴重錯誤", L"Visor：严重错误", L"Visor: 致命的なエラー", L"Visor: गंभीर त्रुटि")
 
+// Actualizaciones
+VISOR_TEXT(UpdateAvailable, L"Visor {} está disponible", L"Visor {} is available", L"Visor {} est disponible", L"Visor {} ist verfügbar", L"Visor {} è disponibile", L"O Visor {} está disponível", L"Visor {} 已推出", L"Visor {} 已发布", L"Visor {} を利用できます", L"Visor {} उपलब्ध है")
+VISOR_TEXT(UpdateInstall, L"Actualizar", L"Update", L"Mettre à jour", L"Aktualisieren", L"Aggiorna", L"Atualizar", L"更新", L"更新", L"更新", L"अपडेट करें")
+VISOR_TEXT(UpdateSkip, L"Omitir esta versión", L"Skip this version", L"Ignorer cette version", L"Diese Version überspringen", L"Ignora questa versione", L"Pular esta versão", L"略過此版本", L"跳过此版本", L"このバージョンをスキップ", L"यह संस्करण छोड़ें")
+VISOR_TEXT(UpdateDownloading, L"Descargando Visor {}… {} %", L"Downloading Visor {}… {}%", L"Téléchargement de Visor {}… {} %", L"Visor {} wird heruntergeladen… {} %", L"Download di Visor {}… {}%", L"Baixando o Visor {}… {}%", L"正在下載 Visor {}… {}%", L"正在下载 Visor {}… {}%", L"Visor {} をダウンロードしています… {}%", L"Visor {} डाउनलोड हो रहा है… {}%")
+VISOR_TEXT(UpdateFailed, L"No se ha podido actualizar", L"The update couldn't be completed", L"La mise à jour n'a pas pu aboutir", L"Das Update ist fehlgeschlagen", L"Impossibile completare l'aggiornamento", L"Não foi possível atualizar", L"無法更新", L"无法更新", L"更新できませんでした", L"अपडेट नहीं हो सका")
+VISOR_TEXT(UpdateOpenPage, L"Descargar", L"Download", L"Télécharger", L"Herunterladen", L"Scarica", L"Baixar", L"下載", L"下载", L"ダウンロード", L"डाउनलोड करें")
+VISOR_TEXT(UpdateChecking, L"Buscando actualizaciones…", L"Checking for updates…", L"Recherche de mises à jour…", L"Suche nach Updates…", L"Ricerca di aggiornamenti…", L"Procurando atualizações…", L"正在檢查更新…", L"正在检查更新…", L"更新を確認しています…", L"अपडेट खोजे जा रहे हैं…")
+VISOR_TEXT(UpdateNone, L"Visor está al día", L"Visor is up to date", L"Visor est à jour", L"Visor ist auf dem neuesten Stand", L"Visor è aggiornato", L"O Visor está atualizado", L"Visor 已是最新版本", L"Visor 已是最新版本", L"Visor は最新です", L"Visor अप टू डेट है")
+VISOR_TEXT(UpdateCheckFailed, L"No se han podido buscar actualizaciones", L"Couldn't check for updates", L"Impossible de rechercher les mises à jour", L"Updates konnten nicht gesucht werden", L"Impossibile cercare aggiornamenti", L"Não foi possível procurar atualizações", L"無法檢查更新", L"无法检查更新", L"更新を確認できませんでした", L"अपडेट नहीं खोजे जा सके")
+VISOR_TEXT(UpdateAutomatic, L"Buscar actualizaciones una vez al mes", L"Check for updates once a month", L"Rechercher les mises à jour une fois par mois", L"Einmal im Monat nach Updates suchen", L"Cerca aggiornamenti una volta al mese", L"Procurar atualizações uma vez por mês", L"每月檢查一次更新", L"每月检查一次更新", L"月に 1 回更新を確認する", L"महीने में एक बार अपडेट खोजें")
+VISOR_TEXT(UpdateCheckNow, L"Buscar ahora", L"Check now", L"Rechercher", L"Jetzt suchen", L"Cerca ora", L"Procurar agora", L"立即檢查", L"立即检查", L"今すぐ確認", L"अभी खोजें")
+
 // Panel de información
 VISOR_TEXT(RowFile, L"Archivo", L"File", L"Fichier", L"Datei", L"File", L"Arquivo", L"檔案", L"文件", L"ファイル", L"फ़ाइल")
 VISOR_TEXT(PositionOf, L"{} de {}", L"{} of {}", L"{} sur {}", L"{} von {}", L"{} di {}", L"{} de {}", L"{} / {}", L"{} / {}", L"{} / {}", L"{} में से {}")

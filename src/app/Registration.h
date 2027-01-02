@@ -17,6 +17,8 @@ bool SetStartWithWindows(bool enabled);
 
 // Si Visor está registrado (formatos o inicio con Windows) pero ese exe ya no existe, lo registra con la ruta actual.
 void RefreshFileAssociations();
+// Tras actualizar: si Visor está registrado, vuelve a registrarlo, por si la versión nueva abre más formatos.
+bool UpdateFileAssociations();
 
 // Abre la página de Visor en Configuración > Aplicaciones > Aplicaciones predeterminadas.
 void OpenDefaultAppsSettings();

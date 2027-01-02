@@ -3,6 +3,7 @@
 // esos archivos, no los lleva y desinstala.
 //
 //   VisorSetup.exe [/silent [/default] [/background]]
+//   VisorSetup.exe /update [/open <imagen>]: lo ejecuta Visor para actualizarse (src/update)
 //   VisorUninstall.exe [/silent]
 //   /lang es|en|fr|de|it|pt|zh-Hant|zh-Hans|ja|hi: idioma de las ventanas (por defecto, el de Windows)
 //
@@ -33,7 +34,7 @@ using i18n::S;
 
 namespace {
 
-constexpr wchar_t kUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Visor";
+constexpr wchar_t kUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" VISOR_NAME;
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunApprovedKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 constexpr UINT kResidentExitMessage = WM_APP + 5;  // App::kResidentExitMessage
@@ -52,11 +53,11 @@ fs::path KnownFolder(REFKNOWNFOLDERID id) {
 
 // Siempre la misma carpeta: reinstalar actualiza la copia que hay, nunca deja dos.
 fs::path InstallFolder() {
-    return KnownFolder(FOLDERID_UserProgramFiles) / L"Visor";
+    return KnownFolder(FOLDERID_UserProgramFiles) / L"" VISOR_NAME;
 }
 
 fs::path ShortcutPath() {
-    return KnownFolder(FOLDERID_Programs) / L"Visor.lnk";
+    return KnownFolder(FOLDERID_Programs) / L"" VISOR_NAME L".lnk";
 }
 
 fs::path OwnPath() {
@@ -71,7 +72,7 @@ bool ValueExists(const wchar_t* key, const wchar_t* name) {
 Options CurrentOptions() {
     if (!ValueExists(kUninstallKey, L"DisplayName"))
         return {};
-    return {ValueExists(L"Software\\RegisteredApplications", L"Visor"), ValueExists(kRunKey, L"Visor")};
+    return {ValueExists(L"Software\\RegisteredApplications", L"" VISOR_NAME), ValueExists(kRunKey, L"" VISOR_NAME)};
 }
 
 // Ejecuta el Visor instalado con `arguments`. Con `wait`, hasta que termina; lanza si no devuelve 0.
@@ -192,7 +193,7 @@ void WriteUninstallEntry(const fs::path& folder) {
     for (const auto& file : fs::directory_iterator(folder))
         bytes += file.file_size();
     const std::wstring uninstaller = L"\"" + (folder / L"VisorUninstall.exe").native() + L"\"";
-    set(L"DisplayName", L"Visor");
+    set(L"DisplayName", L"" VISOR_NAME);
     set(L"DisplayVersion", L"" VISOR_VERSION);
     set(L"DisplayIcon", (folder / L"Visor.exe").native());
     set(L"Publisher", L"Nacho García Gómez");
@@ -204,7 +205,8 @@ void WriteUninstallEntry(const fs::path& folder) {
     setNumber(L"NoRepair", 1);
 }
 
-void Install(const Options& options) {
+// Cambia la copia instalada por la que lleva este ejecutable. `closed` pasa a true en cuanto cierra los Visor abiertos.
+void ReplaceFiles(bool& closed) {
     const fs::path folder = InstallFolder();
     const fs::path fresh = folder.native() + L".new", old = folder.native() + L".old";
     fs::remove_all(fresh);
@@ -217,6 +219,7 @@ void Install(const Options& options) {
     Extract(fresh);
 
     // La carpeta se cambia entera, y si algo falla vuelve la que había: nunca queda a medias.
+    closed = true;
     CloseRunning(folder);
     const bool update = fs::exists(folder);
     if (update)
@@ -232,13 +235,29 @@ void Install(const Options& options) {
 
     CreateShortcut(folder / L"Visor.exe");
     WriteUninstallEntry(folder);
+    std::error_code error;
+    fs::remove_all(old, error);
+}
+
+void Install(const Options& options) {
+    bool closed = false;
+    ReplaceFiles(closed);
+    const fs::path folder = InstallFolder();
     RunVisor(folder, options.makeDefault ? L"--register" : L"--unregister", true);
     if (options.background)
         RunVisor(folder, L"--startup on", false);  // ese proceso se queda en segundo plano
     else
         RunVisor(folder, L"--startup off", true);
-    std::error_code error;
-    fs::remove_all(old, error);
+}
+
+// El usuario puede tener desactivado el inicio de Visor en el Administrador de tareas: bit 0 del primer byte.
+bool StartsWithWindows() {
+    BYTE approved[12]{};
+    DWORD size = sizeof(approved);
+    return ValueExists(kRunKey, L"" VISOR_NAME) &&
+           !(RegGetValueW(HKEY_CURRENT_USER, kRunApprovedKey, L"" VISOR_NAME, RRF_RT_REG_BINARY, nullptr, approved, &size) ==
+                 ERROR_SUCCESS &&
+             (approved[0] & 1));
 }
 
 // Borra este ejecutable, que ya no está en la carpeta de Visor, mientras aún se ejecuta: el archivo desaparece al
@@ -265,12 +284,43 @@ void DeleteSelf(const fs::path& self) {
         SetFileInformationByHandle(file.get(), FileDispositionInfoEx, &disposition, sizeof(disposition));
 }
 
+std::wstring ErrorText(HRESULT hr);
+
+// Actualización pedida desde Visor: sin preguntas y sin cambiar nada de lo configurado. Al terminar, bien o mal, vuelve
+// a abrir la imagen que se estaba viendo (`open`; vacía: Visor sin imagen; nullptr: no abre nada).
+int Update(const wchar_t* open) noexcept {
+    std::wstring error;
+    bool closed = false;
+    try {
+        const auto com = wil::CoInitializeEx(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        ReplaceFiles(closed);
+        RunVisor(InstallFolder(), L"--update-registration", true);
+    } catch (...) {
+        error = ErrorText(wil::ResultFromCaughtException());
+    }
+    if (closed) {
+        try {
+            const fs::path folder = InstallFolder();
+            if (open)
+                RunVisor(folder, *open ? (L"\"" + std::wstring(open) + L"\"").c_str() : L"", false);
+            if (StartsWithWindows())
+                RunVisor(folder, L"--resident", false);
+        }
+        CATCH_LOG();
+    }
+    if (!error.empty())
+        MessageBoxW(nullptr, (std::wstring(i18n::Text(S::UpdateFailed)) + L"\n\n" + error).c_str(), L"Visor",
+                    MB_ICONERROR | MB_SETFOREGROUND);
+    DeleteSelf(OwnPath());  // Visor lo descargó en la carpeta temporal solo para esto
+    return error.empty() ? 0 : 1;
+}
+
 void Uninstall() {
     const fs::path folder = InstallFolder();
     CloseRunning(folder);
     if (fs::exists(folder / L"Visor.exe"))
         RunVisor(folder, L"--unregister", true);  // formatos e inicio con Windows
-    RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunApprovedKey, L"Visor");
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunApprovedKey, L"" VISOR_NAME);
     fs::remove(ShortcutPath());
 
     // Este ejecutable está en esa carpeta: en marcha no se puede borrar, pero sí moverlo.
@@ -283,7 +333,17 @@ void Uninstall() {
         DeleteSelf(temporary);
     }
     fs::remove_all(folder);
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\" VISOR_NAME);  // ajustes de las actualizaciones
     RegDeleteTreeW(HKEY_CURRENT_USER, kUninstallKey);  // al final: si algo falla, se puede repetir
+}
+
+std::wstring ErrorText(HRESULT hr) {
+    wil::unique_hlocal_string text;
+    FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, DWORD(hr), 0,
+                   reinterpret_cast<wchar_t*>(text.put()), 0, nullptr);
+    wchar_t code[16];
+    swprintf_s(code, L"0x%08X", unsigned(hr));
+    return (text ? std::wstring(text.get()) + L"\n" : std::wstring()) + code;
 }
 
 // Hace el trabajo. Texto del error, o vacío si todo ha ido bien.
@@ -293,13 +353,7 @@ std::wstring Work(bool install, const Options& options) noexcept {
         install ? Install(options) : Uninstall();
         return {};
     } catch (...) {
-        const HRESULT hr = wil::ResultFromCaughtException();
-        wil::unique_hlocal_string text;
-        FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
-                       DWORD(hr), 0, reinterpret_cast<wchar_t*>(text.put()), 0, nullptr);
-        wchar_t code[16];
-        swprintf_s(code, L"0x%08X", unsigned(hr));
-        return (text ? std::wstring(text.get()) + L"\n" : std::wstring()) + code;
+        return ErrorText(wil::ResultFromCaughtException());
     }
 }
 
@@ -463,6 +517,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             language = argv[i + 1];
     i18n::Init(language);
     const bool install = FindResourceW(nullptr, MAKEINTRESOURCEW(IDR_PAYLOAD), RT_RCDATA) != nullptr;
+    if (install && has(L"/update")) {
+        const wchar_t* open = nullptr;
+        for (int i = 1; i + 1 < argc; ++i)
+            if (_wcsicmp(argv[i], L"/open") == 0)
+                open = argv[i + 1];
+        return Update(open);
+    }
     if (has(L"/silent"))
         return Work(install, {has(L"/default"), has(L"/background")}).empty() ? 0 : 1;
     const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};

@@ -10,8 +10,8 @@
 
 namespace {
 
-constexpr wchar_t kAppName[] = L"Visor";  // nombre en RegisteredApplications (y en registeredAppUser=)
-constexpr wchar_t kCapabilities[] = L"Software\\Visor\\Capabilities";
+constexpr wchar_t kAppName[] = L"" VISOR_NAME;  // nombre en RegisteredApplications (y en registeredAppUser=)
+constexpr wchar_t kCapabilities[] = L"Software\\" VISOR_NAME L"\\Capabilities";
 constexpr wchar_t kRun[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 // Lo que el usuario decide en Configuración o en el Administrador de tareas: bit 0 del primer byte, desactivada.
 constexpr wchar_t kRunApproved[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
@@ -137,7 +137,8 @@ void UnregisterFileAssociations() {
         RegDeleteKeyValueW(HKEY_CURRENT_USER, openWith.c_str(), progId.c_str());
     }
     RegDeleteTreeW(HKEY_CURRENT_USER, kApplication);
-    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Visor");
+    RegDeleteTreeW(HKEY_CURRENT_USER, kCapabilities);
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\" VISOR_NAME);  // salvo que queden ahí los ajustes de las actualizaciones
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 }
 
@@ -148,6 +149,12 @@ void RefreshFileAssociations() {
         RegisterFileAssociations();
     if (PointsToMissingExe(kRun, kAppName))
         SetString(kRun, kAppName, StartupCommand());
+}
+
+bool UpdateFileAssociations() {
+    return RegGetValueW(HKEY_CURRENT_USER, L"Software\\RegisteredApplications", kAppName, RRF_RT_REG_SZ, nullptr, nullptr,
+                        nullptr) != ERROR_SUCCESS ||
+           RegisterFileAssociations();
 }
 
 void OpenDefaultAppsSettings() {

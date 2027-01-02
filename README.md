@@ -8,7 +8,8 @@ enseña los formatos de hoy, con sus colores y su HDR.
 - **SVG de verdad:** nítido a cualquier zoom, con texto en cualquier escritura, filtros y animaciones.
 - **Color fiel:** perfiles ICC, el perfil de la pantalla y salida HDR.
 - **Imágenes gigantes:** hasta un gigapíxel.
-- **Seguro:** los formatos más delicados se abren en un proceso aislado. No se conecta a Internet.
+- **Seguro:** los formatos más delicados se abren en un proceso aislado. Solo se conecta a Internet para buscar
+  actualizaciones, una vez al mes, y se puede desactivar.
 - **En diez idiomas,** con tema claro y oscuro.
 
 ## Descargar
@@ -16,6 +17,9 @@ enseña los formatos de hoy, con sus colores y su HDR.
 En [Releases](https://github.com/CivisNacho/Visor-Imagen/releases/latest) está el instalador para Windows de 64 bits. No
 pide permisos de administrador. No está firmado, así que Windows puede avisar al abrirlo: «Más información» > «Ejecutar de
 todas formas».
+
+Una vez al mes, Visor mira si hay una versión nueva y, si la hay, ofrece instalarla con un clic. Se desactiva en la ayuda
+(`F1`), donde también se puede buscar a mano.
 
 ## Uso
 
@@ -81,6 +85,20 @@ las casillas empiezan como esté configurado y la copia anterior se sustituye; s
 
 Sin ventanas: `VisorSetup.exe /silent [/default] [/background]` y `VisorUninstall.exe /silent`. No está firmado, así
 que SmartScreen avisa si se descarga de Internet. El código está en `src/setup`.
+
+### Actualizaciones
+
+El código está en `src/update`. Como mucho una vez cada 30 días, con la imagen ya en pantalla, la copia instalada descarga
+`VisorUpdate-<arquitectura>.txt` de la última release: versión, tamaño y SHA-256 del instalador, con una firma ECDSA P-256
+que se comprueba con la clave pública compilada en Visor. No envía ningún dato (GitHub ve la dirección IP, como en
+cualquier descarga). Al pulsar «Actualizar» baja el instalador, lo comprueba y lo ejecuta con `/update`, que cierra Visor,
+cambia la copia, conserva la configuración y vuelve a abrir la imagen. El paquete MSIX y las compilaciones sueltas no buscan
+actualizaciones.
+
+- **Una sola vez:** `packaging\make-update-key.ps1` crea la clave. La privada queda en `%USERPROFILE%\.visor` (guarda una
+  copia: sin ella no se pueden publicar más actualizaciones) y la pública, en `packaging\update-key.pub`, va al repositorio.
+- **En cada versión:** sube `VISOR_VERSION`, ejecuta `packaging\make-setup.ps1` y adjunta a la release `v<versión>` los dos
+  archivos que genera, el instalador y `VisorUpdate-x64.txt`.
 
 ## Formatos
 

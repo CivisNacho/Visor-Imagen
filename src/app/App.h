@@ -10,6 +10,7 @@
 #include "render/GpuImage.h"
 #include "render/Renderer.h"
 #include "ui/Overlay.h"
+#include "update/Updater.h"
 #include "view/ViewState.h"
 
 #include <chrono>
@@ -77,6 +78,7 @@ private:
     void buildInfo();
     void performAction(const Overlay::Hit& hit);
     void deleteCurrent();
+    void onUpdateChanged();
     void dragZoomSlider(float x);
     std::wstring describe(bool details = true, bool view = true) const;  // «JPEG · 3840×2400 · 3/15 · 40 %»
     Scene makeScene(double now) const;
@@ -189,6 +191,11 @@ private:
     bool background_ = false;  // residente oculto, a la espera de una imagen
     ResidentRequest request_;  // la última recibida
 
+    Updater updater_;
+    Updater::Status update_;    // lo que muestra la interfaz
+    bool updateAsked_ = false;  // ya se miró si tocaba buscar actualizaciones desde que se abrió la ventana
+    bool canUpdate_ = false, autoUpdate_ = false;
+
     bool showUi_ = false, showInfo_ = false, showHelp_ = false;  // pruebas con --dump
     bool bench_ = false;
     bool dedicatedGpu_ = false;  // --gpu dedicated: la GPU de alto rendimiento en equipos con dos
@@ -204,6 +211,7 @@ private:
     bool themeSwitch_ = false;         // --theme-switch
     bool light_ = false;               // tema claro
     std::optional<POINT> dumpHover_;   // --hover X Y
+    SIZE dumpSize_{};                  // --window-size ancho alto
     std::wstring dumpToast_;           // --toast texto
     int progressiveFrames_ = 0;
     std::chrono::steady_clock::time_point progressiveStart_;
